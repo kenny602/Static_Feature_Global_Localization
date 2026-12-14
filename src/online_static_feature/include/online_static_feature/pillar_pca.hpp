@@ -66,4 +66,7 @@ pcl::PointCloud<pcl::PointXYZRGB>::Ptr classifyAllPillars(
     int &out_voxel_corner_count,    // PLANAR 벽 pillar 내 빨간색 voxel corner 포인트 수
     int &out_wall_pillar_count,     // per-voxel corner 탐지 대상 벽 pillar 수
     int &out_corner_ds_removed,     // FPS 다운샘플링으로 제거된 corner 포인트 수
-    ClassifyTiming *timing = nullptr);
+    ClassifyTiming *timing = nullptr,
+    // 센서 위치(포인트와 같은 좌표계). use_range_adaptive_fill에서 기둥 거리 r 계산용.
+    // nullptr이면 거리 적응을 하지 않는다(지도 batch 경로).
+    const Eigen::Vector3f *sensor_pos = nullptr);

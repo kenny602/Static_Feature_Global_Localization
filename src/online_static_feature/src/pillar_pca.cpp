@@ -289,7 +289,8 @@ pcl::PointCloud<pcl::PointXYZRGB>::Ptr classifyAllPillars(
     int &out_voxel_corner_count,
     int &out_wall_pillar_count,
     int &out_corner_ds_removed,
-    ClassifyTiming *timing)
+    ClassifyTiming *timing,
+    const Eigen::Vector3f *sensor_pos)
 {
     using ProfClock = std::chrono::steady_clock;
     using ProfMs = std::chrono::duration<double, std::milli>;
@@ -377,6 +378,15 @@ pcl::PointCloud<pcl::PointXYZRGB>::Ptr classifyAllPillars(
     double g_math_ms = 0.0, g_emit_ms = 0.0, g_phi_ms = 0.0;
     double g_eig_ms = 0.0;
     long g_pillars = 0, g_eig_cnt = 0;
+
+    // [저널 1번] 거리 적응 점유율 기준. 센서 위치가 있을 때만 켠다.
+    const bool range_adaptive_fill =
+        params.use_range_adaptive_fill && sensor_pos != nullptr &&
+        params.vert_ang_res_deg > 0.0;
+    const double voxel_size_d = static_cast<double>(params.voxel_size);
+    const double dtheta_v_rad = params.vert_ang_res_deg * M_PI / 180.0;
+    const double sensor_x = sensor_pos ? static_cast<double>(sensor_pos->x()) : 0.0;
+    const double sensor_y = sensor_pos ? static_cast<double>(sensor_pos->y()) : 0.0;
 
     const int classify_threads = std::max(1, params.classify_num_threads);
     const size_t reserve_per_thread =
@@ -559,8 +569,21 @@ pcl::PointCloud<pcl::PointXYZRGB>::Ptr classifyAllPillars(
             // Case 2: voxel 2개 이상
             // ────────────────────────────────────────────────────────────
  
+            // [저널 1번] o_b(r) = o_b · min(1, δ / (r·Δθ_v))
+            // 기둥 (i, j)의 중심은 voxel_map.cpp의 floor(x/δ) 규칙에 따라 (i + 0.5)·δ.
+            double fill_thresh = params.fill_ratio_thresh;
+            if (range_adaptive_fill)
+            {
+                const double cx = (static_cast<double>(kv.first.i) + 0.5) * voxel_size_d;
+                const double cy = (static_cast<double>(kv.first.j) + 0.5) * voxel_size_d;
+                const double r = std::hypot(cx - sensor_x, cy - sensor_y);
+                const double ring_gap = r * dtheta_v_rad;
+                if (ring_gap > voxel_size_d)
+                    fill_thresh *= voxel_size_d / ring_gap;
+            }
+
             // ── Case 2A: fill_ratio 높음 → φ 통계로 벽/동적 판정 ─────────
-            if (fill_ratio > params.fill_ratio_thresh)
+            if (fill_ratio > fill_thresh)
             {
                 // k_min 만 제외한 나머지 voxel 전부로 φ mean/std 계산 (표본 1개면 std=0, 평균 조건만 적용).
                 // k_max 도 포함한다: 2~3복셀 pillar도 검사를 받고, 실외에서는 천장이 k_max에 찍히는 일이 드물다.
