@@ -22,7 +22,7 @@
 # 출력: $OUT_ROOT/<cond>/attempt_N/{map_localizer.csv, map_localizer_summary.txt, *_latency.csv, launch.log, bag.log}
 # 평가: python3 $ISAAC_DATA/experiments/eval_isaac_ate.py --results $OUT_ROOT --out $OUT_ROOT/eval
 set -m   # roslaunch 를 별도 프로세스 그룹으로 → kill -INT 가 먹는다
-WS="${WS:-/home/rain/online_static_feature_ws}"
+WS="${WS:-/home/rain/MAV_journal_ws}"
 source /opt/ros/noetic/setup.bash
 source "$WS/devel/setup.bash"
 

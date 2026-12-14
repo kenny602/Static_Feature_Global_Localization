@@ -9,7 +9,7 @@ set -u
 
 N=${1:-5}
 PHASES=${2:-both}
-WS=/home/rain/online_static_feature_ws
+WS=/home/rain/MAV_journal_ws
 YAML="$WS/src/online_static_feature/config/localization.yaml"
 BAG=/home/rain/data/ETRI_노은역/bag/test1_ros1_standard.bag
 BACKUP="$WS/output/localization.yaml.orig"

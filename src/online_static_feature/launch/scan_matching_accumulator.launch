@@ -21,7 +21,7 @@
   <arg name="publish_only_full_window" default="true" />
   <arg name="latency_log_enabled" default="true" />
   <arg name="latency_log_path"
-       default="/home/rain/online_static_feature_ws/output/bag_scan_matching/scan_matching_accumulator_latency.csv" />
+       default="/home/rain/MAV_journal_ws/output/bag_scan_matching/scan_matching_accumulator_latency.csv" />
 
   <node pkg="online_static_feature"
         type="scan_matching_accumulator_node"

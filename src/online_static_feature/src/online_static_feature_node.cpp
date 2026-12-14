@@ -173,9 +173,9 @@ private:
     std::string local_origin_mode_ = "none";
     std::string origin_las_path_;
     std::string save_feature_history_path_ =
-        "/home/rain/online_static_feature_ws/output/online_static_features.pcd";
+        "/home/rain/MAV_journal_ws/output/online_static_features.pcd";
     std::string latency_log_path_ =
-        "/home/rain/online_static_feature_ws/output/online_static_feature_latency.csv";
+        "/home/rain/MAV_journal_ws/output/online_static_feature_latency.csv";
 
     int window_frames_ = 3;
     int publish_every_n_frames_ = 1;

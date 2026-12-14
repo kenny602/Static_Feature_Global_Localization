@@ -184,7 +184,7 @@ private:
     std::string pose_topic_ = "scan_matching_pose";
     std::string registration_type_ = "VGICP";
     std::string latency_log_path_ =
-        "/home/rain/online_static_feature_ws/output/bag_scan_matching/scan_matching_accumulator_latency.csv";
+        "/home/rain/MAV_journal_ws/output/bag_scan_matching/scan_matching_accumulator_latency.csv";
 
     int window_frames_ = 4;
     int submap_frames_ = 6;

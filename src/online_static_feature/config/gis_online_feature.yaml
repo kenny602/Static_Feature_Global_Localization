@@ -11,8 +11,8 @@ floor_ransac_thresh: 0.05
 floor_ransac_iters: 1000
 
 voxel_size: 0.5
-n_voxel_min: 3
-n_pillar_min: 3
+n_voxel_min: 4
+n_pillar_min: 4
 
 use_voxel_filter: 0
 voxel_s_thresh: 0.25
@@ -84,5 +84,5 @@ origin_las_path: /home/rain/data/국토부_GIS_map/20250730072521533_gps_sorted.
 publish_feature_history: false
 feature_history_topic: feature_map_colored
 save_on_shutdown_pcd: false
-save_feature_history_path: /home/rain/online_static_feature_ws/output/pcd_map/online_static_features_20cm복셀.pcd
+save_feature_history_path: /home/rain/MAV_journal_ws/output/pcd_map/online_static_features_20cm복셀.pcd
 max_feature_history_points: 200000000

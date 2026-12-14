@@ -38,9 +38,9 @@
   <arg name="source_mode"  default="static" />  <!-- features | static | accumulated -->
   <arg name="matcher_type" default="vgicp" />        <!-- ndt | gicp | vgicp | icp | plane_icp -->
   <!-- <arg name="output_dir"
-       default="/home/rain/online_static_feature_ws/output/map_localizer/ETRI_LAS_EVAL/static_point/small_gicp/TRACK024/3frame/chunk08_50cm" /> -->
+       default="/home/rain/MAV_journal_ws/output/map_localizer/ETRI_LAS_EVAL/static_point/small_gicp/TRACK024/3frame/chunk08_50cm" /> -->
   <arg name="output_dir"
-       default="/home/rain/online_static_feature_ws/output/map_localizer/ETRI_노은역/forICRA/static_point" />
+       default="/home/rain/MAV_journal_ws/output/map_localizer/ETRI_노은역/forICRA/static_point" />
 
   <!-- 데이터셋별 설정 파일. bag(노은역) = localization.yaml,
        LAS 트랙 평가 = localization_las.yaml (input_topic 과 map_pcd_path 가 다르다).
