@@ -9,6 +9,7 @@ find_package(catkin REQUIRED COMPONENTS
   pcl_conversions
   pcl_ros
   roscpp
+  rosbag
   nav_msgs
   sensor_msgs
   std_msgs
@@ -90,6 +91,17 @@ target_link_libraries(pcd_window_feature_batch_node
   ${catkin_LIBRARIES}
   ${PCL_LIBRARIES}
   # pillar_pca.cpp를 공유하므로 동일하게 필요하다.
+  $<$<BOOL:${OpenMP_CXX_FOUND}>:OpenMP::OpenMP_CXX>
+)
+
+# 오프라인 deskew 평가 도구 (scan-to-map, 노드 아님)
+add_executable(deskew_map_eval
+  tools/deskew_map_eval.cpp
+  ${SMALL_GICP_ROOT}/src/small_gicp/registration/registration.cpp
+  ${SMALL_GICP_ROOT}/src/small_gicp/registration/registration_helper.cpp
+)
+target_link_libraries(deskew_map_eval
+  ${catkin_LIBRARIES}
   $<$<BOOL:${OpenMP_CXX_FOUND}>:OpenMP::OpenMP_CXX>
 )
 

@@ -7,6 +7,7 @@
 #include <ros/ros.h>
 #include <sensor_msgs/PointCloud2.h>
 #include <small_gicp/registration/registration_helper.hpp>
+#include <small_gicp/util/lie.hpp>
 
 #include <Eigen/Geometry>
 
@@ -135,8 +136,13 @@ private:
     {
         ros::Time stamp;
         std::string lidar_frame;
+        // 출력용: dense window·feature에 쓰는 클라우드와 그 pose (deskew 시 스캔 끝 기준 보정본)
         CloudXYZI::Ptr raw;
         Eigen::Matrix4f T_odom_lidar = Eigen::Matrix4f::Identity();
+        // 정합용: 다음 프레임의 target. deskew 여부와 무관하게 보정 안 한 스캔과 그 정합 pose.
+        // deskew=false면 raw/T_odom_lidar와 같다.
+        CloudXYZI::Ptr reg;
+        Eigen::Matrix4f T_reg = Eigen::Matrix4f::Identity();
     };
 
     struct LatencyRecord
@@ -168,6 +174,7 @@ private:
         double dense_window_publish_ms = 0.0;
         double submap_publish_ms = 0.0;
         double callback_total_ms = 0.0;
+        int deskew_applied = 0;         // 1 = 출력 클라우드를 이번 스캔 속도로 보정함
     };
 
     ros::NodeHandle nh_;
@@ -221,6 +228,37 @@ private:
     bool has_last_delta_ = false;
     std::ofstream latency_log_;
 
+    // ── 스캔 내 운동 왜곡 보정(deskew) ────────────────────────────────────────
+    // 회전형 LiDAR는 한 스캔(scan_period) 동안 열(column)마다 측정 시각이 다르다.
+    // LOAM(Zhang & Singh, RSS 2014) V-C와 같이 스캔 동안 등속(각속도·선속도 일정)을 가정하고,
+    // 그 속도를 "이번 스캔 자신의 운동"으로 둔다(과거 프레임 속도는 한 프레임 늦다).
+    //   xi_dot = Log(T_reg,k-1^{-1} T_reg,k) / (t_k - t_k-1),   p' = Exp((t_j - t_end) * xi_dot) * p
+    // 이번 스캔의 운동은 보정하지 않은 스캔끼리의 정합으로 구한다. 연속 두 스캔은 등속이면
+    // 왜곡이 같아 서로 상쇄되므로, 정합 결과의 차이가 곧 스캔 1회분 운동이다.
+    // 보정 안 한 스캔의 정합 pose T_reg는 점들의 평균 측정 시각, 즉 스캔 중간 pose다
+    // (노은역 맵 평가: 중간 기준 보정 후 맵 정합 pose가 T_reg에서 거의 움직이지 않고,
+    // 끝 기준은 이번 스캔 운동의 약 0.5배 움직였다). 그래서 스캔 끝 pose는 반 스캔만 외삽한다.
+    // 정합 target까지 자기 추정 속도로 보정하고 정합·보정을 반복하면(LOAM 반복형), 정합이
+    // 관측하는 것이 두 프레임 속도 추정의 차이뿐이라 속도가 발산했다(노은역에서 1 → 5 m/s).
+    // 그래서 정합은 보정 안 한 스캔끼리 하고, 보정은 출력(dense cloud, feature, localizer 입력)에만 한다.
+    // 출력 점은 스캔 끝 시각의 센서 좌표계, 출력 pose는 T_reg,k · Exp((1 - reg_pose_time) · scan_period · xi_dot),
+    // 출력 시각은 스캔 끝(header.stamp + scan_period)이다(LOAM 그림 6의 sweep 끝 재투영).
+    bool deskew_ = false;
+    double scan_period_ = 0.1;           // [s] 1024x10 모드
+    // 보정 안 한 스캔 정합 pose의 실효 시각(스캔 시작 0 ~ 끝 1). 점들의 평균 측정 시각.
+    static constexpr double kRegPoseTime = 0.5;
+    Eigen::Matrix<double, 6, 1> last_twist_rate_ = Eigen::Matrix<double, 6, 1>::Zero();
+    bool has_last_twist_ = false;        // 이번 프레임 정합 실패 시 직전 속도로 대신 보정
+    bool deskew_unorganized_warned_ = false;
+
+    // deskew용으로 보존한 전처리 스캔: 거리 crop만 한 센서 좌표 점 + 각 점의 열 번호
+    struct RawScan
+    {
+        CloudXYZI::Ptr pts;
+        std::vector<uint32_t> col;
+        uint32_t width = 0;
+    };
+
     void loadParams()
     {
         // pnh_.param("파라미터 이름", 저장할 변수, 기본값)
@@ -272,6 +310,8 @@ private:
                    latency_log_enabled_);
         pnh_.param("verbose_registration", verbose_registration_,
                    verbose_registration_);
+        pnh_.param("deskew", deskew_, deskew_);
+        pnh_.param("scan_period", scan_period_, scan_period_);
 
         window_frames_ = std::max(1, window_frames_);
         submap_frames_ = std::max(1, submap_frames_);
@@ -358,7 +398,7 @@ private:
             << "small_gicp_prepare_ms,small_gicp_align_ms,buffer_ms,"
             << "pose_publish_ms,dense_window_build_ms,"
             << "dense_window_publish_ms,submap_publish_ms,"
-            << "callback_total_ms\n";
+            << "callback_total_ms,deskew_applied\n";
         latency_log_.flush();
 
         ROS_INFO_STREAM("[scan_matching_accumulator] latency log: "
@@ -395,41 +435,146 @@ private:
             << r.dense_window_build_ms << ','
             << r.dense_window_publish_ms << ','
             << r.submap_publish_ms << ','
-            << r.callback_total_ms << '\n';
+            << r.callback_total_ms << ','
+            << r.deskew_applied << '\n';
         latency_log_.flush();
     }
 
-    // NaN 제거, small-GICP의 거리 및 높이 필터
-    // PointCloud2 -> PointXYZI 클라우드로 만듦
-    CloudXYZI::Ptr preprocessRawCloud(const sensor_msgs::PointCloud2ConstPtr &msg) const
+    // SE(3) Log (small_gicp::se3_exp의 역). 반환 [rx, ry, rz, tx, ty, tz]
+    static Eigen::Matrix<double, 6, 1> se3Log(const Eigen::Isometry3d &T)
+    {
+        const Eigen::AngleAxisd aa(T.linear());
+        const double theta = aa.angle();
+        const Eigen::Vector3d omega = theta * aa.axis();
+        const Eigen::Matrix3d W = small_gicp::skew(omega);
+        Eigen::Matrix3d V_inv;
+        if (theta < 1e-6)
+            V_inv = Eigen::Matrix3d::Identity() - 0.5 * W + (1.0 / 12.0) * W * W;
+        else
+            V_inv = Eigen::Matrix3d::Identity() - 0.5 * W +
+                    (1.0 - theta * std::sin(theta) /
+                               (2.0 * (1.0 - std::cos(theta)))) /
+                        (theta * theta) * W * W;
+        Eigen::Matrix<double, 6, 1> xi;
+        xi.head<3>() = omega;
+        xi.tail<3>() = V_inv * T.translation();
+        return xi;
+    }
+
+    // deskew 적용 가능 여부: 스위치 + organized cloud(열 = 측정 시각 순서)
+    bool deskewApplicable(const sensor_msgs::PointCloud2ConstPtr &msg)
+    {
+        if (!deskew_)
+            return false;
+        if (msg->height > 1 && msg->width > 1)
+            return true;
+        if (!deskew_unorganized_warned_)
+        {
+            ROS_WARN("[scan_matching_accumulator] deskew=true but input cloud is "
+                     "unorganized (height=%u). deskew disabled for this input.",
+                     msg->height);
+            deskew_unorganized_warned_ = true;
+        }
+        return false;
+    }
+
+    // NaN 제거, 거리 crop. PointCloud2 -> PointXYZI
+    // keep_columns=false: 높이 crop까지 해서 그대로 정합에 쓴다(기존 동작).
+    // keep_columns=true : deskew용. 높이 crop은 보정 후 좌표로 해야 하므로 미루고,
+    //                     각 점의 열 번호를 같이 보존한다(deskewAndCrop에서 사용).
+    RawScan preprocessRawCloud(const sensor_msgs::PointCloud2ConstPtr &msg,
+                               bool keep_columns) const
     {
         CloudXYZI::Ptr in(new CloudXYZI());
         pcl::fromROSMsg(*msg, *in); // ROS 메세지를 PCL로 변환
 
-        CloudXYZI::Ptr out(new CloudXYZI());
-        out->reserve(in->size());
+        RawScan scan;
+        scan.pts.reset(new CloudXYZI());
+        scan.pts->reserve(in->size());
+        scan.width = in->width;
+        if (keep_columns)
+            scan.col.reserve(in->size());
         const double min_r2 = min_range_ * min_range_;
         const double max_r2 = max_range_ * max_range_;
 
-        for (const auto &p : in->points)
+        for (size_t i = 0; i < in->points.size(); ++i)
         {
+            const auto &p = in->points[i];
             if (!std::isfinite(p.x) || !std::isfinite(p.y) ||
                 !std::isfinite(p.z))
             {
                 continue;
             }
-            if (p.z < z_min_ || p.z > z_max_)
+            // 거리 crop은 센서 측정값 기준이므로 보정 전 좌표로 판단한다.
+            const double r2_raw = static_cast<double>(p.x) * p.x +
+                                  static_cast<double>(p.y) * p.y +
+                                  static_cast<double>(p.z) * p.z;
+            if (r2_raw < min_r2 || r2_raw > max_r2)
+                continue;
+            if (!keep_columns && (p.z < z_min_ || p.z > z_max_))
                 continue;
 
-            const double r2 = static_cast<double>(p.x) * p.x +
-                              static_cast<double>(p.y) * p.y +
-                              static_cast<double>(p.z) * p.z;
-            if (r2 < min_r2 || r2 > max_r2)
-                continue;
-
-            out->push_back(p);
+            scan.pts->push_back(p);
+            if (keep_columns)
+                scan.col.push_back(static_cast<uint32_t>(i % scan.width));
         }
 
+        scan.pts->width = static_cast<uint32_t>(scan.pts->size());
+        scan.pts->height = 1;
+        scan.pts->is_dense = true;
+        return scan;
+    }
+
+    // 스캔 끝 시각 기준 보정(xi_dot == nullptr면 보정 없음) 후 높이 crop.
+    // 점 시각은 Ouster 't' 필드가 아니라 열 번호로 만든다:
+    //   t_j = (c_j / W) * scan_period  (스캔 시작 기준),  c_j = index % W
+    // 노은역 2025-08-13 bag(OS-1-128)에서 't'는 0이 아닌 열에서 열 번호에 정확히
+    // 선형(1024열 = 100.0 ms)이지만, 프레임마다 약 25 %의 열(16열 패킷 단위)이 range가
+    // 유효한데 t = 0으로 기록되어 있다. 't'를 쓰면 그 점들이 스캔 시작에 측정된 것으로
+    // 잘못 보정된다. 스캔 끝 t_end = scan_period 이므로 t_j - t_end = (c_j / W - 1) * scan_period.
+    // 열마다 변환이 하나이므로 W개만 미리 계산한다.
+    CloudXYZI::Ptr deskewAndCrop(const RawScan &scan,
+                                 const Eigen::Matrix<double, 6, 1> *xi_dot) const
+    {
+        const uint32_t W = scan.width;
+        const bool do_deskew = xi_dot && W > 1 && scan.col.size() == scan.pts->size();
+        std::vector<Eigen::Matrix3f> col_R;
+        std::vector<Eigen::Vector3f> col_t;
+        if (do_deskew)
+        {
+            col_R.resize(W);
+            col_t.resize(W);
+            for (uint32_t c = 0; c < W; ++c)
+            {
+                const double dt_to_end =
+                    (static_cast<double>(c) / static_cast<double>(W) - 1.0) *
+                    scan_period_;
+                const Eigen::Isometry3d T_end_c =
+                    small_gicp::se3_exp(dt_to_end * (*xi_dot));
+                col_R[c] = T_end_c.linear().cast<float>();
+                col_t[c] = T_end_c.translation().cast<float>();
+            }
+        }
+
+        CloudXYZI::Ptr out(new CloudXYZI());
+        out->reserve(scan.pts->size());
+        for (size_t i = 0; i < scan.pts->size(); ++i)
+        {
+            PointXYZI q = scan.pts->points[i];
+            if (do_deskew)
+            {
+                const uint32_t c = scan.col[i];
+                const Eigen::Vector3f v =
+                    col_R[c] * Eigen::Vector3f(q.x, q.y, q.z) + col_t[c];
+                q.x = v.x();
+                q.y = v.y();
+                q.z = v.z();
+            }
+            // 높이 crop은 정합에 쓰는 좌표(보정 후) 기준
+            if (q.z < z_min_ || q.z > z_max_)
+                continue;
+            out->push_back(q);
+        }
         out->width = static_cast<uint32_t>(out->size());
         out->height = 1;
         out->is_dense = true;
@@ -506,7 +651,7 @@ private:
         for (int i = static_cast<int>(frames_.size()) - count;
              i < static_cast<int>(frames_.size()); ++i)
         {
-            total_points += frames_[i].raw->size();
+            total_points += frames_[i].reg->size();
         }
         submap_xyzi->reserve(total_points);
 
@@ -514,22 +659,25 @@ private:
              i < static_cast<int>(frames_.size()); ++i)
         {
             // 각 과거 프레임은 아직 자신의 LiDAR 좌표계에 저장되어 있으므로 T_odom_lidar로 변환 필요
-            CloudXYZI::Ptr aligned = transformCloud(frames_[i].raw,
-                                                    frames_[i].T_odom_lidar);
+            CloudXYZI::Ptr aligned = transformCloud(frames_[i].reg,
+                                                    frames_[i].T_reg);
             *submap_xyzi += *aligned; // odom 좌표계로 옮긴 프레임들을 모두 submap에 합침
         }
 
         return toXYZ(submap_xyzi);
     }
 
-    // 1. 과거 frame으로 target submap 생성
-    // 2. 현재 raw를 source로 변환
+    // 1. 과거 frame으로 target submap 생성 (보정 안 한 정합용 클라우드)
+    // 2. 현재 정합용 클라우드를 source로 변환
     // 3. 이전 pose로 initial guess 생성
-    // 4. small-GICP 정합
+    // 4. small-GICP 정합 → 현재 스캔의 정합 pose T_reg
+    // ok: 정합을 실제로 했으면 true (첫 프레임, 점 부족이면 false)
     Eigen::Matrix4f estimatePose(const CloudXYZI::Ptr &raw,
                                  const ros::Time &stamp,
-                                 LatencyRecord &latency)
+                                 LatencyRecord &latency,
+                                 bool &ok)
     {
+        ok = false;
         if (frames_.empty()) // 과거 프레임이 없으면
             return Eigen::Matrix4f::Identity(); // 첫 LiDAR 위치를 odom 원점으로 정의
 
@@ -555,12 +703,12 @@ private:
                 << ", source=" << source->size()
                 << ". Reusing previous pose.");
             has_last_delta_ = false; // 이 프레임은 이동량이 없으므로 다음 프레임 예측에 직전 delta를 쓰면 안 된다
-            return frames_.back().T_odom_lidar; // 정합에 필요한 포인트 수가 너무 적으면, 직전 pose 재사용
+            return frames_.back().T_reg; // 정합에 필요한 포인트 수가 너무 적으면, 직전 pose 재사용
         }
 
-        Eigen::Matrix4f guess = frames_.back().T_odom_lidar;     // Initial guess 기본값 - 직전 pose
+        Eigen::Matrix4f guess = frames_.back().T_reg;     // Initial guess 기본값 - 직전 pose
         if (use_constant_velocity_guess_ && has_last_delta_)     // 등속도 모델: 직전 정합에서 구한 이동량이 있으면
-            guess = last_delta_ * frames_.back().T_odom_lidar;   // last_delta_: 직전 두 pose 간 변화량 (직전 이동량이 다음 프레임에도 반복 가정)
+            guess = last_delta_ * frames_.back().T_reg;   // last_delta_: 직전 두 pose 간 변화량 (직전 이동량이 다음 프레임에도 반복 가정)
 
         // 매 프레임마다 RegistrationSetting을 구성함
         small_gicp::RegistrationSetting setting;
@@ -605,8 +753,9 @@ private:
             << ", source=" << source->size()
             << ", target=" << target->size());
 
-        last_delta_ = final_pose * frames_.back().T_odom_lidar.inverse();
+        last_delta_ = final_pose * frames_.back().T_reg.inverse();
         has_last_delta_ = true;
+        ok = true;
         return final_pose;
     }
 
@@ -676,17 +825,28 @@ private:
         latency.raw_msg_points =
             static_cast<size_t>(msg->width) * static_cast<size_t>(msg->height);
 
+        // deskew를 하면 점이 스캔 끝 시각의 센서 좌표계로 옮겨지므로,
+        // 이 프레임의 모든 출력 시각을 스캔 끝으로 둔다. ouster-ros의 header.stamp는
+        // 스캔 시작(0번 열) 시각이다(노은역 bag: 't' 절편 0, 프레임 간격 0.100 s).
+        const bool apply_deskew = deskewApplicable(msg);
+        const ros::Time stamp = apply_deskew
+            ? msg->header.stamp + ros::Duration(scan_period_)
+            : msg->header.stamp;
+        latency.msg_stamp_sec = stamp.toSec();
+
         stage_start = SteadyClock::now();
-        CloudXYZI::Ptr raw = preprocessRawCloud(msg); // raw cloud 전처리
+        const RawScan scan = preprocessRawCloud(msg, apply_deskew); // raw cloud 전처리
         stage_end = SteadyClock::now();
         latency.preprocess_ms = elapsedMs(stage_start, stage_end);
-        latency.filtered_points = raw->size();
-        if (raw->size() < static_cast<size_t>(min_registration_points_))
+        latency.filtered_points = scan.pts->size();
+        // 정합용 클라우드: 보정 없이 높이 crop만 (deskew=false면 이미 crop된 그대로)
+        const CloudXYZI::Ptr reg = apply_deskew ? deskewAndCrop(scan, nullptr) : scan.pts;
+        if (reg->size() < static_cast<size_t>(min_registration_points_))
         {
             ROS_WARN_STREAM_THROTTLE(
                 1.0,
                 "[scan_matching_accumulator] skipped sparse cloud. points="
-                << raw->size());
+                << reg->size());
             latency.callback_total_ms =
                 elapsedMs(callback_start, SteadyClock::now());
             writeLatencyLog(latency);
@@ -694,16 +854,44 @@ private:
         }
 
         // 현재 pose 추정
-        const Eigen::Matrix4f T_odom_lidar =
-            estimatePose(raw, msg->header.stamp, latency);
+        bool reg_ok = false;
+        const Eigen::Matrix4f T_reg = estimatePose(reg, stamp, latency, reg_ok);
+
+        // 출력 클라우드·pose. deskew면 이번 스캔의 운동(정합 결과)으로 스캔 끝 기준 보정
+        CloudXYZI::Ptr raw = reg;
+        Eigen::Matrix4f T_odom_lidar = T_reg;
+        if (apply_deskew)
+        {
+            const double dt = frames_.empty() ? 0.0 : (stamp - frames_.back().stamp).toSec();
+            if (reg_ok && dt > 1e-3)
+            {
+                const Eigen::Isometry3d T_prev(frames_.back().T_reg.cast<double>());
+                const Eigen::Isometry3d T_curr(T_reg.cast<double>());
+                last_twist_rate_ = se3Log(T_prev.inverse() * T_curr) / dt;
+                has_last_twist_ = true;
+            }
+            // 정합을 못 한 프레임은 직전 속도(등속 가정)로 보정. 첫 프레임은 속도가 없어 보정 안 함.
+            if (has_last_twist_)
+            {
+                stage_start = SteadyClock::now();
+                raw = deskewAndCrop(scan, &last_twist_rate_);
+                // 클라우드(스캔 끝 기준)와 pose의 시각을 맞춘다: 스캔 중간 pose → 끝 pose
+                T_odom_lidar = T_reg * isometryToMatrix(small_gicp::se3_exp(
+                    (1.0 - kRegPoseTime) * scan_period_ * last_twist_rate_));
+                latency.deskew_applied = 1;
+                latency.preprocess_ms += elapsedMs(stage_start, SteadyClock::now());
+            }
+        }
 
         // 현재 프레임을 버퍼에 저장
         stage_start = SteadyClock::now();
         Frame frame;
-        frame.stamp = msg->header.stamp;
+        frame.stamp = stamp;
         frame.lidar_frame = msg->header.frame_id;
         frame.raw = raw;
         frame.T_odom_lidar = T_odom_lidar;
+        frame.reg = reg;
+        frame.T_reg = T_reg;
         // 현재 프레임의 정합이 끝난 뒤 버퍼에 추가됨
         // 이를 통해 현재 프레임은 다음 프레임이 들어왔을 때 registration target의 일부가 됨
         frames_.push_back(frame);
@@ -720,7 +908,7 @@ private:
         // pose 발행
         stage_start = SteadyClock::now();
         pose_pub_.publish(poseMsgFromMatrix(T_odom_lidar,
-                                            msg->header.stamp,
+                                            stamp,
                                             odom_frame_));
         stage_end = SteadyClock::now();
         latency.pose_publish_ms = elapsedMs(stage_start, stage_end);
@@ -749,7 +937,7 @@ private:
         latency.dense_points = dense->size();
 
         stage_start = SteadyClock::now();
-        publishCloud(dense, dense_pub_, msg->header.stamp, odom_frame_);
+        publishCloud(dense, dense_pub_, stamp, odom_frame_);
         stage_end = SteadyClock::now();
         latency.dense_window_publish_ms = elapsedMs(stage_start, stage_end);
         latency.dense_published = 1;
@@ -773,7 +961,7 @@ private:
             submap_xyzi->width = static_cast<uint32_t>(submap_xyzi->size());
             submap_xyzi->height = 1;
             submap_xyzi->is_dense = true;
-            publishCloud(submap_xyzi, submap_pub_, msg->header.stamp,
+            publishCloud(submap_xyzi, submap_pub_, stamp,
                          odom_frame_);
             stage_end = SteadyClock::now();
             latency.submap_publish_ms = elapsedMs(stage_start, stage_end);

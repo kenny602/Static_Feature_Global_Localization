@@ -20,6 +20,8 @@
   <arg name="publish_submap" default="false" />
   <arg name="publish_only_full_window" default="true" />
   <arg name="latency_log_enabled" default="true" />
+  <arg name="deskew" default="false" />
+  <arg name="scan_period" default="0.1" />
   <arg name="latency_log_path"
        default="/home/rain/MAV_journal_ws/output/bag_scan_matching/scan_matching_accumulator_latency.csv" />
 
@@ -46,5 +48,7 @@
     <param name="publish_only_full_window" value="$(arg publish_only_full_window)" />
     <param name="latency_log_enabled" value="$(arg latency_log_enabled)" />
     <param name="latency_log_path" value="$(arg latency_log_path)" />
+    <param name="deskew" value="$(arg deskew)" />
+    <param name="scan_period" value="$(arg scan_period)" />
   </node>
 </launch>
