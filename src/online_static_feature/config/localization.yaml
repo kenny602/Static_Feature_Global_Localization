@@ -41,13 +41,14 @@ scan_matching_accumulator_node:
 
   latency_log_enabled: true
 
-  # 스캔 내 운동 왜곡 보정(3-2). LOAM(V-C)처럼 스캔 동안 등속을 가정하고, 속도는 이번 스캔
-  # 자신의 운동(보정 안 한 연속 스캔끼리의 정합 결과)으로 둔다. 정합은 그대로, 출력 클라우드
-  # (dense_window_cloud → feature, localizer 입력)만 스캔 끝 시각의 센서 좌표계로 보정한다.
-  # 발행 pose/cloud 시각도 스캔 끝(header.stamp + scan_period). organized cloud(Ouster)에서만 동작.
+  # 스캔 내 운동 왜곡 보정(3-2). LiDAR only 등속 가정(KISS-ICP 방식): 직전 두 프레임 pose로 구한
+  # 속도로 이번 스캔을 정합 전에 스캔 끝 시각의 센서 좌표계로 보정하고, 보정된 스캔끼리 정합한다.
+  # 정합 결과가 곧 스캔 끝 pose이고, 발행 pose/cloud 시각도 스캔 끝(header.stamp + scan_period).
   # 점 시각은 열 번호로 합성한다(2025-08-13 bag의 't' 필드는 약 25 % 열이 0으로 깨져 있음).
   deskew: false
   scan_period: 0.1          # [s] 1024x10 모드
+  stamp_at_scan_end: false  # ouster-ros header.stamp = 스캔 시작
+  deskew_unorganized_index_time: false
 
 # ── static feature 추출 ────────────────────────────────────────────────────
 # source_mode=accumulated일 때는 이 노드를 아예 기동하지 않는다.

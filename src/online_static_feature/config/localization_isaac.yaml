@@ -41,6 +41,14 @@ scan_matching_accumulator_node:
 
   latency_log_enabled: true
 
+  # 스캔 내 운동 왜곡 보정(localization.yaml 설명 참고). Isaac RTX lidar 입력은 노은역과 두 가지가 다르다:
+  #  - unorganized(height=1, 131071점, 64점씩 열 우선)라 점 순서를 시각 순서로 보고 index로 시각을 만든다.
+  #  - header.stamp가 스캔 끝 시각이라 출력 시각을 옮기지 않는다.
+  deskew: false
+  scan_period: 0.1
+  stamp_at_scan_end: true
+  deskew_unorganized_index_time: true
+
 # ── static feature 추출 ────────────────────────────────────────────────────
 # source_mode=accumulated일 때는 이 노드를 아예 기동하지 않는다.
 # 알고리즘 임계값은 gis_online_feature.yaml에서 온다.
