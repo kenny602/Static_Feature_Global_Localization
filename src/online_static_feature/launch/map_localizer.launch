@@ -34,6 +34,8 @@
   <arg name="map_pcd_path"          default="" />
   <arg name="map_pcd_path2"         default="" />
   <arg name="feature_window_frames" default="" />
+  <!-- accumulator 스캔 내 운동 왜곡 보정(true|false). 비우면 yaml 값. -->
+  <arg name="deskew" default="" />
 
   <arg name="source_mode"  default="static" />  <!-- features | static | accumulated -->
   <arg name="matcher_type" default="vgicp" />        <!-- ndt | gicp | vgicp | icp | plane_icp -->
@@ -56,6 +58,7 @@
   <node pkg="online_static_feature" type="scan_matching_accumulator_node"
         name="scan_matching_accumulator_node" output="screen">
     <param name="latency_log_path" value="$(arg output_dir)/accumulator_latency.csv" />
+    <param name="deskew" value="$(arg deskew)" unless="$(eval deskew == '')" />
   </node>
 
   <!-- static feature 추출: accumulated 조건에서는 기동하지 않는다.
