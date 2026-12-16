@@ -128,18 +128,44 @@ map_localizer:
   #  z   : 맵 지면 17.06 + 센서 높이 0.64 = 17.70.
   #        센서 높이는 첫 스캔의 지면 z(-0.64)에서 역산했고 교수님 값 0.6 m와 일치.
   #        GPS 고도는 쓰지 말 것 - 평탄 구간인데 세션 중 21.8~39.7로 18 m 흔들린다.
-  #  yaw : 교수님 확인값 0. GPS 궤적 출발 heading +1.1°,
+  #  init_roll/pitch/yaw 단위는 rad (map_localizer_node.cpp: Eigen::AngleAxisd).
+  #  yaw : -6.35° (0813). map_localizer 첫 프레임 정합 후 출력 yaw -0.110 rad(-6.31°)와 일치.
+  #        (이전 기록: 교수님 확인값 0. GPS 궤적 출발 heading +1.1°,
   #        CloudCompare 진행방향 5점 TLS 적합 -0.36° -> 셋이 일치.
   #        yaw 오차 2°면 50 m 점이 1.7 m 밀린다. sg_max_corr_dist=2.0 이므로
-  #        ±2° 안이어야 하는데 충분히 들어온다.
-  init_x: 396.38
-  init_y: 206.76
-  init_z: 17.78
-  init_yaw: -6.35
+  #        ±2° 안이어야 하는데 충분히 들어온다.)
+
+  # LAS map 말고 교수님이 주신 지도에서 250813 백파일
   # init_x: 0.0
   # init_y: 0.0
   # init_z: 0.0
   # init_yaw: 0.0
+
+  # 250813 백파일
+  init_x: 396.38
+  init_y: 206.76
+  init_z: 17.78
+  init_yaw: -0.1108          # [rad] = -6.35°. 이전 값 -6.35는 rad로 읽혀 -3.83°로 들어갔다
+
+  # 250919 백파일
+  # 처음 120 s 스캔 누적 서브맵을 지도에 6DoF ICP (최근접 중앙값 0.16 m, 4DoF 2위 후보와 inlier 0.70 vs 0.39)
+  # LAS_ICRA_map 기준 첫 스캔 라이다 자세. yaw 3.31°, roll 2.16°, pitch -0.82° (각도 파라미터는 rad)
+  # init_x: 398.93
+  # init_y: 206.60
+  # init_z: 17.72
+  # init_roll: 0.0377
+  # init_pitch: -0.0144
+  # init_yaw: 0.0578
+
+  # 260821 백파일
+  # 처음 85 s(지상 직진 구간) 스캔 누적 서브맵을 지도에 6DoF ICP (최근접 중앙값 0.18 m, 4DoF 2위 후보와 inlier 0.66 vs 0.38)
+  # LAS_ICRA_map 기준 첫 스캔 라이다 자세. yaw 95.26°, roll -0.03°, pitch -0.73° (각도 파라미터는 rad)
+  # init_x: 287.12
+  # init_y: 278.80
+  # init_z: 20.09
+  # init_roll: -0.0005
+  # init_pitch: -0.0127
+  # init_yaw: 1.6627
 
   map_voxel_leaf: 0.5           # 맵 로드 직후 1회. matcher 종류와 무관. -> 0.2 이상을 써야 다운샘플링 됨
   # RViz 표시용 map_cloud 토픽 전용 축약 [m]. 정합에는 영향 없음.
