@@ -136,9 +136,14 @@ private:
     {
         ros::Time stamp;
         std::string lidar_frame;
-        // 정합·출력 공용 클라우드와 그 pose. deskew면 스캔 끝 기준으로 보정된 클라우드와 스캔 끝 pose.
+        // 출력용: dense window·feature에 쓰는 클라우드와 그 pose. deskew면 스캔 끝 기준 보정본과 스캔 끝 pose.
         CloudXYZI::Ptr raw;
         Eigen::Matrix4f T_odom_lidar = Eigen::Matrix4f::Identity();
+        // 정합용: 다음 프레임의 target과 속도 계산에 쓰는 클라우드와 정합 pose.
+        // deskew=false 또는 deskew_mode=cv면 raw/T_odom_lidar와 같다.
+        // deskew_mode=twopass면 보정 안 한 스캔과 그 정합 pose(스캔 중간 pose).
+        CloudXYZI::Ptr reg;
+        Eigen::Matrix4f T_reg = Eigen::Matrix4f::Identity();
     };
 
     struct LatencyRecord
@@ -170,7 +175,7 @@ private:
         double dense_window_publish_ms = 0.0;
         double submap_publish_ms = 0.0;
         double callback_total_ms = 0.0;
-        int deskew_applied = 0;         // 1 = 직전 속도로 보정한 뒤 정합함
+        int deskew_applied = 0;         // 1 = 이 프레임 클라우드를 보정함 (cv: 정합 전, twopass: 출력만)
         // 진단용: 이 프레임 출력 pose(T_odom_lidar)와 보정에 쓴 속도(se(3), [rad/s, m/s])
         double pose_xyz_rpy[6] = {0, 0, 0, 0, 0, 0};
         double deskew_twist[6] = {0, 0, 0, 0, 0, 0};   // wx wy wz vx vy vz
@@ -229,17 +234,33 @@ private:
 
     // ── 스캔 내 운동 왜곡 보정(deskew) ────────────────────────────────────────
     // 회전형 LiDAR는 한 스캔(scan_period) 동안 열(column)마다 측정 시각이 다르다.
-    // LiDAR only 등속 가정(KISS-ICP 방식): 직전 두 프레임의 정합 pose로 속도를 구하고,
-    //   xi_dot = Log(T_k-2^{-1} T_k-1) / (t_k-1 - t_k-2),   p' = Exp((t_j - t_end) * xi_dot) * p
-    // 이번 스캔을 정합 "전에" 스캔 끝 시각의 센서 좌표계로 보정한다. 정합 target도 같은 방식으로
-    // 보정된 직전 스캔이므로, 정합 결과가 곧 스캔 끝 pose다(외삽 없음). 클라우드·pose·발행 시각이
-    // 모두 스캔 끝이다. 첫 두 프레임은 속도가 없어 보정 없이 정합한다.
-    // 이전 구현(이번 스캔 자신의 속도로 출력만 보정 + 반 스캔 외삽, ff5e04a)은 외삽에 속도 추정
-    // 잡음이 그대로 실려 Isaac 직진 구간 회전 오차가 두 배가 되어 교체했다.
+    // 두 방식 모두 스캔 동안 등속을 가정하고 점을 스캔 끝 시각의 센서 좌표계로 옮긴다.
+    //   p' = Exp((t_j - t_end) * xi_dot) * p.  클라우드·pose·발행 시각이 모두 스캔 끝이다.
+    // deskew_mode 로 속도를 어디서 얻는지 고른다.
+    //
+    // [cv] 등속 예측 보정 (KISS-ICP 방식, 기본값)
+    //   xi_dot = Log(T_k-2^{-1} T_k-1) / (t_k-1 - t_k-2)  (직전 두 프레임 스캔 끝 pose)
+    //   이번 스캔을 정합 "전에" 보정한다. 정합 target도 같은 방식으로 보정된 직전 스캔이므로
+    //   정합 결과가 곧 스캔 끝 pose다(외삽 없음). 첫 두 프레임은 속도가 없어 보정 없이 정합한다.
+    //   정합 실패 프레임 다음은 속도를 모르므로 보정하지 않는다.
+    //
+    // [twopass] 이번 스캔 자신의 속도로 출력만 보정 (LOAM에 인용된 VICP 방식에 가까움, ff5e04a)
+    //   1) 보정 안 한 스캔끼리 정합 → T_reg. 연속 두 스캔은 등속이면 왜곡이 같아 상쇄되므로
+    //      xi_dot = Log(T_reg,k-1^{-1} T_reg,k) / (t_k - t_k-1) 가 이번 스캔의 운동이다.
+    //   2) 그 속도로 출력 클라우드(dense window → feature, localizer 입력)만 스캔 끝 기준 보정.
+    //   보정 안 한 스캔의 정합 pose는 점들의 평균 측정 시각, 즉 스캔 중간 pose라서(노은역 맵 평가)
+    //   출력 pose는 반 스캔만 외삽한다: T_odom_lidar = T_reg · Exp((1 - 0.5) · scan_period · xi_dot).
+    //   정합 실패 프레임은 직전 속도로 보정한다.
+    //   Isaac 결과: 회전 구간은 좋아지지만 외삽에 속도 추정 잡음이 실려 직진 구간 회전 오차가 커졌다.
+    //   (cv도 직진 구간은 같은 경향 — 원인은 공통인 속도 추정 잡음)
     bool deskew_ = false;
+    std::string deskew_mode_ = "cv";     // cv | twopass
+    bool deskew_twopass_ = false;        // deskew_mode_ == "twopass"
     double scan_period_ = 0.1;           // [s] 1024x10 모드
+    // twopass: 보정 안 한 스캔 정합 pose의 실효 시각(스캔 시작 0 ~ 끝 1). 점들의 평균 측정 시각.
+    static constexpr double kRegPoseTime = 0.5;
     Eigen::Matrix<double, 6, 1> last_twist_rate_ = Eigen::Matrix<double, 6, 1>::Zero();
-    bool has_last_twist_ = false;        // 직전 두 프레임 정합이 성공해 속도가 있는가
+    bool has_last_twist_ = false;        // 보정에 쓸 속도가 있는가
     bool deskew_unorganized_warned_ = false;
     // header.stamp가 스캔 끝 시각인가. ouster-ros는 스캔 시작(false), Isaac Sim RTX lidar는 스캔 끝(true).
     bool stamp_at_scan_end_ = false;
@@ -310,6 +331,16 @@ private:
         pnh_.param("verbose_registration", verbose_registration_,
                    verbose_registration_);
         pnh_.param("deskew", deskew_, deskew_);
+        pnh_.param("deskew_mode", deskew_mode_, deskew_mode_);
+        if (deskew_mode_ != "cv" && deskew_mode_ != "twopass")
+        {
+            ROS_WARN_STREAM("[scan_matching_accumulator] unknown deskew_mode '" << deskew_mode_
+                            << "' (cv | twopass). using cv.");
+            deskew_mode_ = "cv";
+        }
+        deskew_twopass_ = (deskew_mode_ == "twopass");
+        if (deskew_)
+            ROS_INFO_STREAM("[scan_matching_accumulator] deskew on, mode=" << deskew_mode_);
         pnh_.param("scan_period", scan_period_, scan_period_);
         pnh_.param("stamp_at_scan_end", stamp_at_scan_end_, stamp_at_scan_end_);
         pnh_.param("deskew_unorganized_index_time", deskew_unorganized_index_time_,
@@ -667,7 +698,7 @@ private:
         for (int i = static_cast<int>(frames_.size()) - count;
              i < static_cast<int>(frames_.size()); ++i)
         {
-            total_points += frames_[i].raw->size();
+            total_points += frames_[i].reg->size();
         }
         submap_xyzi->reserve(total_points);
 
@@ -675,18 +706,18 @@ private:
              i < static_cast<int>(frames_.size()); ++i)
         {
             // 각 과거 프레임은 아직 자신의 LiDAR 좌표계에 저장되어 있으므로 T_odom_lidar로 변환 필요
-            CloudXYZI::Ptr aligned = transformCloud(frames_[i].raw,
-                                                    frames_[i].T_odom_lidar);
+            CloudXYZI::Ptr aligned = transformCloud(frames_[i].reg,
+                                                    frames_[i].T_reg);
             *submap_xyzi += *aligned; // odom 좌표계로 옮긴 프레임들을 모두 submap에 합침
         }
 
         return toXYZ(submap_xyzi);
     }
 
-    // 1. 과거 frame으로 target submap 생성 (보정 안 한 정합용 클라우드)
+    // 1. 과거 frame의 정합용 클라우드(reg, T_reg)로 target submap 생성
     // 2. 현재 정합용 클라우드를 source로 변환
     // 3. 이전 pose로 initial guess 생성
-    // 4. small-GICP 정합 → 현재 스캔의 pose
+    // 4. small-GICP 정합 → 현재 스캔의 정합 pose T_reg
     // ok: 정합을 실제로 했으면 true (첫 프레임, 점 부족이면 false)
     Eigen::Matrix4f estimatePose(const CloudXYZI::Ptr &raw,
                                  const ros::Time &stamp,
@@ -719,12 +750,12 @@ private:
                 << ", source=" << source->size()
                 << ". Reusing previous pose.");
             has_last_delta_ = false; // 이 프레임은 이동량이 없으므로 다음 프레임 예측에 직전 delta를 쓰면 안 된다
-            return frames_.back().T_odom_lidar; // 정합에 필요한 포인트 수가 너무 적으면, 직전 pose 재사용
+            return frames_.back().T_reg; // 정합에 필요한 포인트 수가 너무 적으면, 직전 pose 재사용
         }
 
-        Eigen::Matrix4f guess = frames_.back().T_odom_lidar;     // Initial guess 기본값 - 직전 pose
+        Eigen::Matrix4f guess = frames_.back().T_reg;     // Initial guess 기본값 - 직전 pose
         if (use_constant_velocity_guess_ && has_last_delta_)     // 등속도 모델: 직전 정합에서 구한 이동량이 있으면
-            guess = last_delta_ * frames_.back().T_odom_lidar;   // last_delta_: 직전 두 pose 간 변화량 (직전 이동량이 다음 프레임에도 반복 가정)
+            guess = last_delta_ * frames_.back().T_reg;   // last_delta_: 직전 두 pose 간 변화량 (직전 이동량이 다음 프레임에도 반복 가정)
 
         // 매 프레임마다 RegistrationSetting을 구성함
         small_gicp::RegistrationSetting setting;
@@ -769,7 +800,7 @@ private:
             << ", source=" << source->size()
             << ", target=" << target->size());
 
-        last_delta_ = final_pose * frames_.back().T_odom_lidar.inverse();
+        last_delta_ = final_pose * frames_.back().T_reg.inverse();
         has_last_delta_ = true;
         ok = true;
         return final_pose;
@@ -856,51 +887,72 @@ private:
         stage_end = SteadyClock::now();
         latency.preprocess_ms = elapsedMs(stage_start, stage_end);
         latency.filtered_points = scan.pts->size();
-        // 정합·출력 클라우드: deskew면 직전 속도로 스캔 끝 기준 보정 후 높이 crop
-        // (deskew=false면 이미 crop된 그대로)
-        CloudXYZI::Ptr raw = scan.pts;
+        // 정합용 클라우드(reg). deskew=false면 이미 crop된 그대로.
+        //   cv: 직전 속도로 스캔 끝 기준 보정 후 높이 crop (정합 전 보정)
+        //   twopass: 보정 없이 높이 crop만
+        CloudXYZI::Ptr reg = scan.pts;
         if (apply_deskew)
         {
             stage_start = SteadyClock::now();
-            const bool use_twist = has_last_twist_;
-            raw = deskewAndCrop(scan, use_twist ? &last_twist_rate_ : nullptr);
-            latency.deskew_applied = use_twist ? 1 : 0;
+            const bool use_twist = !deskew_twopass_ && has_last_twist_;
+            reg = deskewAndCrop(scan, use_twist ? &last_twist_rate_ : nullptr);
             if (use_twist)
+            {
+                latency.deskew_applied = 1;
                 for (int i = 0; i < 6; ++i)
                     latency.deskew_twist[i] = last_twist_rate_(i);
+            }
             latency.preprocess_ms += elapsedMs(stage_start, SteadyClock::now());
         }
-        if (raw->size() < static_cast<size_t>(min_registration_points_))
+        if (reg->size() < static_cast<size_t>(min_registration_points_))
         {
             ROS_WARN_STREAM_THROTTLE(
                 1.0,
                 "[scan_matching_accumulator] skipped sparse cloud. points="
-                << raw->size());
+                << reg->size());
             latency.callback_total_ms =
                 elapsedMs(callback_start, SteadyClock::now());
             writeLatencyLog(latency);
             return;
         }
 
-        // 현재 pose 추정 (deskew면 스캔 끝 pose)
+        // 정합 pose 추정 (cv: 스캔 끝 pose, twopass: 스캔 중간 pose)
         bool reg_ok = false;
-        const Eigen::Matrix4f T_odom_lidar = estimatePose(raw, stamp, latency, reg_ok);
+        const Eigen::Matrix4f T_reg = estimatePose(reg, stamp, latency, reg_ok);
 
-        // 다음 프레임 보정에 쓸 속도: 직전 프레임 → 이번 프레임 (둘 다 스캔 끝 pose)
+        // 속도 갱신: 직전 프레임 → 이번 프레임의 정합 pose 차이
+        //   cv: 다음 프레임 보정에 쓴다. 정합 실패면 속도를 모르므로 다음 프레임은 보정 안 함.
+        //   twopass: 이번 프레임 출력 보정에 바로 쓴다. 정합 실패면 직전 속도를 그대로 쓴다.
         if (apply_deskew)
         {
             const double dt = frames_.empty() ? 0.0 : (stamp - frames_.back().stamp).toSec();
             if (reg_ok && dt > 1e-3)
             {
-                const Eigen::Isometry3d T_prev(frames_.back().T_odom_lidar.cast<double>());
-                const Eigen::Isometry3d T_curr(T_odom_lidar.cast<double>());
+                const Eigen::Isometry3d T_prev(frames_.back().T_reg.cast<double>());
+                const Eigen::Isometry3d T_curr(T_reg.cast<double>());
                 last_twist_rate_ = se3Log(T_prev.inverse() * T_curr) / dt;
                 has_last_twist_ = true;
             }
-            else
+            else if (!deskew_twopass_)
             {
-                has_last_twist_ = false;   // 정합 실패: 속도를 모르므로 다음 프레임은 보정 안 함
+                has_last_twist_ = false;
             }
+        }
+
+        // 출력 클라우드·pose (dense window → feature, localizer 입력)
+        CloudXYZI::Ptr raw = reg;
+        Eigen::Matrix4f T_odom_lidar = T_reg;
+        if (apply_deskew && deskew_twopass_ && has_last_twist_)
+        {
+            stage_start = SteadyClock::now();
+            raw = deskewAndCrop(scan, &last_twist_rate_);
+            // 클라우드(스캔 끝 기준)와 pose의 시각을 맞춘다: 스캔 중간 pose → 끝 pose
+            T_odom_lidar = T_reg * isometryToMatrix(small_gicp::se3_exp(
+                (1.0 - kRegPoseTime) * scan_period_ * last_twist_rate_));
+            latency.deskew_applied = 1;
+            for (int i = 0; i < 6; ++i)
+                latency.deskew_twist[i] = last_twist_rate_(i);
+            latency.preprocess_ms += elapsedMs(stage_start, SteadyClock::now());
         }
         {
             const Eigen::Matrix3d Rm = T_odom_lidar.block<3, 3>(0, 0).cast<double>();
@@ -920,6 +972,8 @@ private:
         frame.lidar_frame = msg->header.frame_id;
         frame.raw = raw;
         frame.T_odom_lidar = T_odom_lidar;
+        frame.reg = reg;
+        frame.T_reg = T_reg;
         // 현재 프레임의 정합이 끝난 뒤 버퍼에 추가됨
         // 이를 통해 현재 프레임은 다음 프레임이 들어왔을 때 registration target의 일부가 됨
         frames_.push_back(frame);

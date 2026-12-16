@@ -41,11 +41,16 @@ scan_matching_accumulator_node:
 
   latency_log_enabled: true
 
-  # 스캔 내 운동 왜곡 보정(3-2). LiDAR only 등속 가정(KISS-ICP 방식): 직전 두 프레임 pose로 구한
-  # 속도로 이번 스캔을 정합 전에 스캔 끝 시각의 센서 좌표계로 보정하고, 보정된 스캔끼리 정합한다.
-  # 정합 결과가 곧 스캔 끝 pose이고, 발행 pose/cloud 시각도 스캔 끝(header.stamp + scan_period).
+  # 스캔 내 운동 왜곡 보정(3-2). 스캔 동안 등속을 가정하고 점을 스캔 끝 시각의 센서 좌표계로 옮긴다.
+  # 발행 pose/cloud 시각도 스캔 끝(header.stamp + scan_period).
+  # deskew_mode:
+  #   cv      등속 예측 보정(KISS-ICP 방식). 직전 두 프레임 pose로 구한 속도로 이번 스캔을 정합 "전에"
+  #           보정하고, 보정된 스캔끼리 정합한다. 정합 결과가 곧 스캔 끝 pose(외삽 없음).
+  #   twopass 보정 안 한 스캔끼리 정합해 이번 스캔 자신의 속도를 얻고(정합 pose = 스캔 중간 pose),
+  #           그 속도로 출력 클라우드만 보정 + pose를 반 스캔 외삽해 스캔 끝 pose로 둔다.
   # 점 시각은 열 번호로 합성한다(2025-08-13 bag의 't' 필드는 약 25 % 열이 0으로 깨져 있음).
   deskew: false
+  deskew_mode: cv           # cv | twopass
   scan_period: 0.1          # [s] 1024x10 모드
   stamp_at_scan_end: false  # ouster-ros header.stamp = 스캔 시작
   deskew_unorganized_index_time: false
