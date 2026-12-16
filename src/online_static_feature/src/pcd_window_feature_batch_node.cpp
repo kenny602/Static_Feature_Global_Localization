@@ -653,7 +653,7 @@ int main(int argc, char **argv)
     std::string input_dir =
         "/home/rain/data/ETRI_노은역/PCD_RESULT";
     std::string output_dir =
-        "/home/rain/online_static_feature_ws/output/pcd_window_features/ETRI_노은역/window_1";
+        "/home/rain/MAV_journal_ws/output/pcd_window_features/ETRI_노은역/window_1";
     std::string merged_output;
     int start_index = 0;
     int end_index = 1832;

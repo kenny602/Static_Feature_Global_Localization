@@ -173,9 +173,9 @@ private:
     std::string local_origin_mode_ = "none";
     std::string origin_las_path_;
     std::string save_feature_history_path_ =
-        "/home/rain/online_static_feature_ws/output/online_static_features.pcd";
+        "/home/rain/MAV_journal_ws/output/online_static_features.pcd";
     std::string latency_log_path_ =
-        "/home/rain/online_static_feature_ws/output/online_static_feature_latency.csv";
+        "/home/rain/MAV_journal_ws/output/online_static_feature_latency.csv";
 
     int window_frames_ = 3;
     int publish_every_n_frames_ = 1;
@@ -193,6 +193,9 @@ private:
     double local_origin_y_ = 0.0;
     double local_origin_z_ = 0.0;
     Eigen::Vector3f local_origin_ = Eigen::Vector3f::Zero();
+    // 최신 동기화 pose의 센서 위치. 포인트와 같은 좌표계(local_origin 차감 포함).
+    // [저널 1번] 거리 적응 점유율 기준에서 기둥 거리 r 계산에 쓴다.
+    Eigen::Vector3f sensor_pos_ = Eigen::Vector3f::Zero();
 
     ClassifyParams params_;
 
@@ -293,6 +296,9 @@ private:
         pnh_.param("H_min_voxel", params_.H_min_voxel, params_.H_min_voxel);
         pnh_.param("fill_ratio_thresh", params_.fill_ratio_thresh, params_.fill_ratio_thresh);
         pnh_.param("horiz_normal_thresh", params_.horiz_normal_thresh, params_.horiz_normal_thresh);
+        pnh_.param("use_range_adaptive_fill", params_.use_range_adaptive_fill,
+                   params_.use_range_adaptive_fill);
+        pnh_.param("vert_ang_res_deg", params_.vert_ang_res_deg, params_.vert_ang_res_deg);
         pnh_.param("use_floor_height_filter", params_.use_floor_height_filter, params_.use_floor_height_filter);
         pnh_.param("floor_height_radius", params_.floor_height_radius, params_.floor_height_radius);
         pnh_.param("floor_height_max", params_.floor_height_max, params_.floor_height_max);
@@ -561,6 +567,12 @@ private:
         map_cloud->reserve(input_xyzi->size());
 
         const Eigen::Affine3f T_map_lidar = poseToAffine(*pose_msg);
+        // 센서 위치: transform_with_pose 여부와 무관하게 pose는 포인트와 같은
+        // 좌표계(odom)이므로 translation이 곧 센서 위치다. 포인트에 local_origin을
+        // 빼면 센서 위치에도 똑같이 뺀다. window 누적 시에는 가장 최근 프레임 기준.
+        sensor_pos_ = T_map_lidar.translation();
+        if (subtract_local_origin_)
+            sensor_pos_ -= local_origin_;
         for (const auto &pt : input_xyzi->points)
         {
             if (!std::isfinite(pt.x) || !std::isfinite(pt.y) || !std::isfinite(pt.z))
@@ -768,7 +780,8 @@ private:
             voxel_corner_cnt,
             wall_pillar_cnt,
             corner_ds_removed,
-            &classify_timing);
+            &classify_timing,
+            &sensor_pos_);
         stage_end = SteadyClock::now();
         timing.classify_pillars_ms = elapsedMs(stage_start, stage_end);
         timing.cls_pillar_math_ms = classify_timing.pillar_math_ms;

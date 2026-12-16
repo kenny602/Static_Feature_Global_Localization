@@ -1,6 +1,6 @@
 실행 방법
 
-cd /home/rain/online_static_feature_ws
+cd /home/rain/MAV_journal_ws
 source /opt/ros/noetic/setup.bash
 source devel/setup.bash
 roslaunch online_static_feature online_static_feature.launch

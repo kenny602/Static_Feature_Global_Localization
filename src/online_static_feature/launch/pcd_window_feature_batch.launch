@@ -1,6 +1,6 @@
 <launch>
   <arg name="input_dir" default="/home/rain/data/ETRI_노은역/PCD_RESULT" />
-  <arg name="output_root" default="/home/rain/online_static_feature_ws/output/pcd_window_features/ETRI_노은역/planar_downsampled" />
+  <arg name="output_root" default="/home/rain/MAV_journal_ws/output/pcd_window_features/ETRI_노은역/planar_downsampled" />
   <arg name="window_frames" default="1" />
   <arg name="start_index" default="0" />
   <arg name="end_index" default="1832" />

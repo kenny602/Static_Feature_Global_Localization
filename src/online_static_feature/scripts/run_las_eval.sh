@@ -27,7 +27,7 @@ CHUNK_SECONDS=${5:-0.7}        # 데이터상 한 프레임 길이(초)
 CHUNK_REF=${6:-last}          # last = 스윕 종료 pose 기준 deskew
 set --
 
-# las_pcl_ROS1 은 online_static_feature_ws 위에 체인해서 빌드돼 있으므로
+# las_pcl_ROS1 은 MAV_journal_ws 위에 체인해서 빌드돼 있으므로
 # 이것 하나만 source 하면 두 패키지가 모두 보인다.
 # (ROS_PACKAGE_PATH 를 src 로 덮어쓰면 안 된다. rospack find 는 되지만
 #  roslaunch 가 devel 의 실행파일을 못 찾는다.)
@@ -36,9 +36,9 @@ source /home/rain/las_pcl_ROS1/devel/setup.bash
 for pkg in online_static_feature las_pcl; do
     rospack find "$pkg" >/dev/null 2>&1 || {
         echo "패키지를 못 찾음: $pkg"
-        echo "las_pcl_ROS1 을 online_static_feature_ws 위에 체인해서 다시 빌드할 것:"
+        echo "las_pcl_ROS1 을 MAV_journal_ws 위에 체인해서 다시 빌드할 것:"
         echo "  cd ~/las_pcl_ROS1 && rm -rf build devel"
-        echo "  source ~/online_static_feature_ws/devel/setup.bash && catkin_make"
+        echo "  source ~/MAV_journal_ws/devel/setup.bash && catkin_make"
         exit 1; }
 done
 
@@ -60,7 +60,7 @@ case "$TRACK" in
 esac
 IYAW=0.0
 
-WS=/home/rain/online_static_feature_ws
+WS=/home/rain/MAV_journal_ws
 OUT="$WS/output/map_localizer/ETRI_LAS_EVAL/ATE/TRACK${TRACK}/${SOURCE_MODE}_${MATCHER}_cs${CHUNK_SECONDS}_${CHUNK_REF}"
 CSV="$OUT/map_localizer.csv"   # map_localizer.launch 의 log_csv_path 와 같은 이름이어야 한다
 

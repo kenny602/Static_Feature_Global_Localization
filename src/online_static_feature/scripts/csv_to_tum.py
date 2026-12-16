@@ -8,7 +8,7 @@ TUM 형식: timestamp tx ty tz qx qy qz qw
 import csv, math, sys, os
 
 # 인자를 안 주면 쓰는 기본값. 여기만 고치면 터미널에서 인자 없이 실행할 수 있다.
-OUT_ROOT = "/home/rain/online_static_feature_ws/output/map_localizer/ETRI_LAS_ICRA"
+OUT_ROOT = "/home/rain/MAV_journal_ws/output/map_localizer/ETRI_LAS_ICRA"
 DEFAULT_CSV = f"{OUT_ROOT}/static_point/best_attempt/map_localizer.csv"
 DEFAULT_TUM = None          # None 이면 입력 csv 와 같은 이름의 .tum
 
