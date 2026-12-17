@@ -51,6 +51,9 @@ scan_matching_accumulator_node:
   # 점 시각은 열 번호로 합성한다(2025-08-13 bag의 't' 필드는 약 25 % 열이 0으로 깨져 있음).
   deskew: false
   deskew_mode: cv           # cv | twopass
+  # 보정 기준 시각. end: 스캔 끝(기본, header.stamp + scan_period) | mid: 스캔 중간(header.stamp + scan_period/2).
+  # 클라우드·pose·발행 시각이 모두 이 시각이 된다. mid이면 보정 폭이 절반(±0.5 스캔)이고 twopass는 외삽이 없다.
+  deskew_ref: end           # end | mid
   scan_period: 0.1          # [s] 1024x10 모드
   stamp_at_scan_end: false  # ouster-ros header.stamp = 스캔 시작
   deskew_unorganized_index_time: false
@@ -142,20 +145,20 @@ map_localizer:
   # init_yaw: 0.0
 
   # 250813 백파일
-  init_x: 396.38
-  init_y: 206.76
-  init_z: 17.78
-  init_yaw: -0.1108          # [rad] = -6.35°. 이전 값 -6.35는 rad로 읽혀 -3.83°로 들어갔다
+  # init_x: 396.38
+  # init_y: 206.76
+  # init_z: 17.78
+  # init_yaw: -0.1108          # [rad] = -6.35°. 이전 값 -6.35는 rad로 읽혀 -3.83°로 들어갔다
 
   # 250919 백파일
   # 처음 120 s 스캔 누적 서브맵을 지도에 6DoF ICP (최근접 중앙값 0.16 m, 4DoF 2위 후보와 inlier 0.70 vs 0.39)
   # LAS_ICRA_map 기준 첫 스캔 라이다 자세. yaw 3.31°, roll 2.16°, pitch -0.82° (각도 파라미터는 rad)
-  # init_x: 398.93
-  # init_y: 206.60
-  # init_z: 17.72
-  # init_roll: 0.0377
-  # init_pitch: -0.0144
-  # init_yaw: 0.0578
+  init_x: 398.93
+  init_y: 206.60
+  init_z: 17.72
+  init_roll: 0.0377
+  init_pitch: -0.0144
+  init_yaw: 0.0578
 
   # 260821 백파일
   # 처음 85 s(지상 직진 구간) 스캔 누적 서브맵을 지도에 6DoF ICP (최근접 중앙값 0.18 m, 4DoF 2위 후보와 inlier 0.66 vs 0.38)

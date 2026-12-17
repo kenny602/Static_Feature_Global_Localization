@@ -20,6 +20,7 @@
 #   ROS_PORT      기본 11411 (전용 roscore 를 띄운다; 0 이면 기본 master 11311 을 그대로 사용)
 #   DESKEW        true | false. 비우면 yaml(localization_isaac.yaml) 값
 #   DESKEW_MODE   cv | twopass. 비우면 yaml 값
+#   DESKEW_REF    end | mid. 비우면 yaml 값
 #
 # 출력: $OUT_ROOT/<cond>/attempt_N/{map_localizer.csv, map_localizer_summary.txt, *_latency.csv, launch.log, bag.log}
 # 평가: python3 $ISAAC_DATA/experiments/eval_isaac_ate.py --results $OUT_ROOT --out $OUT_ROOT/eval
@@ -59,7 +60,7 @@ fi
 cleanup() { [ -n "$RC" ] && kill -INT "$RC" 2>/dev/null && wait "$RC" 2>/dev/null; }
 trap cleanup EXIT
 
-echo "maps: $MAP_NAME | matcher=$MATCHER rate=$RATE deskew=${DESKEW:-yaml} deskew_mode=${DESKEW_MODE:-yaml} | master=${ROS_MASTER_URI:-default}" | tee -a "$LOG"
+echo "maps: $MAP_NAME | matcher=$MATCHER rate=$RATE deskew=${DESKEW:-yaml} deskew_mode=${DESKEW_MODE:-yaml} deskew_ref=${DESKEW_REF:-yaml} | master=${ROS_MASTER_URI:-default}" | tee -a "$LOG"
 
 for A in "${ATTEMPTS[@]}"; do
     BAG="$BAG_DIR/attempt_$A.bag"
@@ -91,6 +92,7 @@ for A in "${ATTEMPTS[@]}"; do
             output_dir:="$OUT" feature_window_frames:="$fw" \
             ${DESKEW:+deskew:=$DESKEW} \
             ${DESKEW_MODE:+deskew_mode:=$DESKEW_MODE} \
+            ${DESKEW_REF:+deskew_ref:=$DESKEW_REF} \
             "${map_args[@]}" \
             init_x:="$ix" init_y:="$iy" init_z:="$iz" \
             init_roll:="${iroll:-0}" init_pitch:="${ipitch:-0}" init_yaw:="$iyaw" \

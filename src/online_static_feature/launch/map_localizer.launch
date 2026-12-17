@@ -38,6 +38,8 @@
   <arg name="deskew" default="" />
   <!-- deskew 방식(cv | twopass). 비우면 yaml 값. -->
   <arg name="deskew_mode" default="" />
+  <!-- deskew 기준 시각(end | mid). 비우면 yaml 값. -->
+  <arg name="deskew_ref" default="" />
 
   <arg name="source_mode"  default="static" />  <!-- features | static | accumulated -->
   <arg name="matcher_type" default="vgicp" />        <!-- ndt | gicp | vgicp | icp | plane_icp -->
@@ -62,6 +64,7 @@
     <param name="latency_log_path" value="$(arg output_dir)/accumulator_latency.csv" />
     <param name="deskew" value="$(arg deskew)" unless="$(eval deskew == '')" />
     <param name="deskew_mode" value="$(arg deskew_mode)" unless="$(eval deskew_mode == '')" />
+    <param name="deskew_ref" value="$(arg deskew_ref)" unless="$(eval deskew_ref == '')" />
   </node>
 
   <!-- static feature 추출: accumulated 조건에서는 기동하지 않는다.

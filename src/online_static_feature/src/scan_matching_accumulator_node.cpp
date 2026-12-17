@@ -234,8 +234,11 @@ private:
 
     // ── 스캔 내 운동 왜곡 보정(deskew) ────────────────────────────────────────
     // 회전형 LiDAR는 한 스캔(scan_period) 동안 열(column)마다 측정 시각이 다르다.
-    // 두 방식 모두 스캔 동안 등속을 가정하고 점을 스캔 끝 시각의 센서 좌표계로 옮긴다.
-    //   p' = Exp((t_j - t_end) * xi_dot) * p.  클라우드·pose·발행 시각이 모두 스캔 끝이다.
+    // 두 방식 모두 스캔 동안 등속을 가정하고 점을 기준 시각 t_ref의 센서 좌표계로 옮긴다.
+    //   p' = Exp((t_j - t_ref) * xi_dot) * p.  클라우드·pose·발행 시각이 모두 t_ref다.
+    // deskew_ref 로 t_ref를 고른다: end(스캔 끝, 기본. FAST-LIO·KISS-ICP 문서 기준) | mid(스캔 중간).
+    //   mid이면 보정 폭이 ±0.5 스캔으로 끝 기준(0~1)의 절반이고, twopass는 외삽이 없어진다.
+    // 아래 설명의 "스캔 끝"은 deskew_ref=mid이면 "스캔 중간"으로 읽는다.
     // deskew_mode 로 속도를 어디서 얻는지 고른다.
     //
     // [cv] 등속 예측 보정 (KISS-ICP 방식, 기본값)
@@ -250,11 +253,16 @@ private:
     //   2) 그 속도로 출력 클라우드(dense window → feature, localizer 입력)만 스캔 끝 기준 보정.
     //   보정 안 한 스캔의 정합 pose는 점들의 평균 측정 시각, 즉 스캔 중간 pose라서(노은역 맵 평가)
     //   출력 pose는 반 스캔만 외삽한다: T_odom_lidar = T_reg · Exp((1 - 0.5) · scan_period · xi_dot).
+    //   일반형: T_reg · Exp((t_ref - 0.5) · scan_period · xi_dot) → deskew_ref=mid이면 외삽 없음.
+    //   (실효 시각 0.5 근거: 노은역 전 구간에서 σ ≈ 0.47(병진) / 0.44(회전))
     //   정합 실패 프레임은 직전 속도로 보정한다.
     //   Isaac 결과: 회전 구간은 좋아지지만 외삽에 속도 추정 잡음이 실려 직진 구간 회전 오차가 커졌다.
     //   (cv도 직진 구간은 같은 경향 — 원인은 공통인 속도 추정 잡음)
     bool deskew_ = false;
     std::string deskew_mode_ = "cv";     // cv | twopass
+    // 보정 기준 시각: end(스캔 끝, 기본) | mid(스캔 중간). 클라우드·pose·발행 시각이 모두 이 시각이다.
+    std::string deskew_ref_ = "end";
+    double deskew_ref_time_ = 1.0;       // 스캔 시작 0 ~ 끝 1 (end 1.0, mid 0.5)
     bool deskew_twopass_ = false;        // deskew_mode_ == "twopass"
     double scan_period_ = 0.1;           // [s] 1024x10 모드
     // twopass: 보정 안 한 스캔 정합 pose의 실효 시각(스캔 시작 0 ~ 끝 1). 점들의 평균 측정 시각.
@@ -339,8 +347,17 @@ private:
             deskew_mode_ = "cv";
         }
         deskew_twopass_ = (deskew_mode_ == "twopass");
+        pnh_.param("deskew_ref", deskew_ref_, deskew_ref_);
+        if (deskew_ref_ != "end" && deskew_ref_ != "mid")
+        {
+            ROS_WARN_STREAM("[scan_matching_accumulator] unknown deskew_ref '" << deskew_ref_
+                            << "' (end | mid). using end.");
+            deskew_ref_ = "end";
+        }
+        deskew_ref_time_ = (deskew_ref_ == "mid") ? 0.5 : 1.0;
         if (deskew_)
-            ROS_INFO_STREAM("[scan_matching_accumulator] deskew on, mode=" << deskew_mode_);
+            ROS_INFO_STREAM("[scan_matching_accumulator] deskew on, mode=" << deskew_mode_
+                            << ", ref=" << deskew_ref_);
         pnh_.param("scan_period", scan_period_, scan_period_);
         pnh_.param("stamp_at_scan_end", stamp_at_scan_end_, stamp_at_scan_end_);
         pnh_.param("deskew_unorganized_index_time", deskew_unorganized_index_time_,
@@ -593,11 +610,12 @@ private:
             col_t.resize(W);
             for (uint32_t c = 0; c < W; ++c)
             {
-                const double dt_to_end =
-                    (static_cast<double>(c) / static_cast<double>(W) - 1.0) *
+                // 기준 시각(deskew_ref_time_: 끝 1.0 / 중간 0.5)의 센서 좌표계로 옮긴다
+                const double dt_to_ref =
+                    (static_cast<double>(c) / static_cast<double>(W) - deskew_ref_time_) *
                     scan_period_;
                 const Eigen::Isometry3d T_end_c =
-                    small_gicp::se3_exp(dt_to_end * (*xi_dot));
+                    small_gicp::se3_exp(dt_to_ref * (*xi_dot));
                 col_R[c] = T_end_c.linear().cast<float>();
                 col_t[c] = T_end_c.translation().cast<float>();
             }
@@ -872,13 +890,17 @@ private:
         latency.raw_msg_points =
             static_cast<size_t>(msg->width) * static_cast<size_t>(msg->height);
 
-        // deskew를 하면 점이 스캔 끝 시각의 센서 좌표계로 옮겨지므로,
-        // 이 프레임의 모든 출력 시각을 스캔 끝으로 둔다. ouster-ros의 header.stamp는
+        // deskew를 하면 점이 기준 시각(스캔 끝 또는 중간)의 센서 좌표계로 옮겨지므로,
+        // 이 프레임의 모든 출력 시각을 기준 시각으로 둔다. ouster-ros의 header.stamp는
         // 스캔 시작(0번 열) 시각이다(노은역 bag: 't' 절편 0, 프레임 간격 0.100 s).
         const bool apply_deskew = deskewApplicable(msg);
-        // header가 이미 스캔 끝이면(stamp_at_scan_end, Isaac) 그대로 둔다.
-        const ros::Time stamp = (apply_deskew && !stamp_at_scan_end_)
-            ? msg->header.stamp + ros::Duration(scan_period_)
+        // 기준 시각 = 스캔 시작 + deskew_ref_time · scan_period.
+        // header가 스캔 끝이면(stamp_at_scan_end, Isaac) 스캔 시작 = header - scan_period.
+        const ros::Time scan_start = stamp_at_scan_end_
+            ? msg->header.stamp - ros::Duration(scan_period_)
+            : msg->header.stamp;
+        const ros::Time stamp = apply_deskew
+            ? scan_start + ros::Duration(deskew_ref_time_ * scan_period_)
             : msg->header.stamp;
         latency.msg_stamp_sec = stamp.toSec();
 
@@ -946,9 +968,10 @@ private:
         {
             stage_start = SteadyClock::now();
             raw = deskewAndCrop(scan, &last_twist_rate_);
-            // 클라우드(스캔 끝 기준)와 pose의 시각을 맞춘다: 스캔 중간 pose → 끝 pose
+            // 클라우드(기준 시각)와 pose의 시각을 맞춘다: 스캔 중간 pose → 기준 시각 pose
+            // (deskew_ref=mid이면 외삽량 0)
             T_odom_lidar = T_reg * isometryToMatrix(small_gicp::se3_exp(
-                (1.0 - kRegPoseTime) * scan_period_ * last_twist_rate_));
+                (deskew_ref_time_ - kRegPoseTime) * scan_period_ * last_twist_rate_));
             latency.deskew_applied = 1;
             for (int i = 0; i < 6; ++i)
                 latency.deskew_twist[i] = last_twist_rate_(i);

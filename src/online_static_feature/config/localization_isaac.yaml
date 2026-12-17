@@ -46,6 +46,7 @@ scan_matching_accumulator_node:
   #  - header.stamp가 스캔 끝 시각이라 출력 시각을 옮기지 않는다.
   deskew: false
   deskew_mode: cv           # cv | twopass (localization.yaml 설명 참고)
+  deskew_ref: end           # end | mid (header가 스캔 끝이므로 mid = header - scan_period/2)
   scan_period: 0.1
   stamp_at_scan_end: true
   deskew_unorganized_index_time: true
