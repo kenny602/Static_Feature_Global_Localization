@@ -6,6 +6,7 @@
 #include <pcl_conversions/pcl_conversions.h>
 #include <ros/ros.h>
 #include <sensor_msgs/PointCloud2.h>
+#include "pose.hpp"
 #include <small_gicp/registration/registration_helper.hpp>
 #include <small_gicp/util/lie.hpp>
 
@@ -36,19 +37,7 @@ using PointXYZI = pcl::PointXYZI;
 using CloudXYZ = pcl::PointCloud<PointXYZ>;
 using CloudXYZI = pcl::PointCloud<PointXYZI>;
 
-// 노드 내부 pose표현인 Matrix4f를 small-GICP가 사용하는 Isometry3d로 변환
-Eigen::Isometry3d matrixToIsometry(const Eigen::Matrix4f &m)
-{
-    Eigen::Isometry3d iso = Eigen::Isometry3d::Identity();
-    iso.matrix() = m.cast<double>();
-    return iso;
-}
-
-// small-GICP 결과를 노드 내부 pose표현으로 되돌림
-Eigen::Matrix4f isometryToMatrix(const Eigen::Isometry3d &iso)
-{
-    return iso.matrix().cast<float>();
-}
+using online_static_feature::Pose;
 
 // pcl 포인트를 small-GICP가 받는 homogeneous 좌표 벡터로 변환
 std::vector<Eigen::Vector4f> cloudToEigenPoints(const CloudXYZ::Ptr &cloud)
@@ -77,24 +66,21 @@ small_gicp::RegistrationSetting::RegistrationType parseRegistrationType(
     return small_gicp::RegistrationSetting::GICP;
 }
 
-// 4x4 pose 행렬을 ROS의 PoseStamped로 변환
-geometry_msgs::PoseStamped poseMsgFromMatrix(const Eigen::Matrix4f &T,
-                                             const ros::Time &stamp,
-                                             const std::string &frame_id)
+// 저장된 자세를 ROS의 PoseStamped로 변환
+geometry_msgs::PoseStamped poseMsgFromPose(const Pose &T,
+                                           const ros::Time &stamp,
+                                           const std::string &frame_id)
 {
-    const Eigen::Matrix3f R = T.block<3, 3>(0, 0);
-    const Eigen::Quaternionf q(R);
-
     geometry_msgs::PoseStamped pose;
     pose.header.stamp = stamp;
     pose.header.frame_id = frame_id;
-    pose.pose.position.x = T(0, 3);
-    pose.pose.position.y = T(1, 3);
-    pose.pose.position.z = T(2, 3);
-    pose.pose.orientation.x = q.x();
-    pose.pose.orientation.y = q.y();
-    pose.pose.orientation.z = q.z();
-    pose.pose.orientation.w = q.w();
+    pose.pose.position.x = T.t.x();
+    pose.pose.position.y = T.t.y();
+    pose.pose.position.z = T.t.z();
+    pose.pose.orientation.x = T.q.x();
+    pose.pose.orientation.y = T.q.y();
+    pose.pose.orientation.z = T.q.z();
+    pose.pose.orientation.w = T.q.w();
     return pose;
 }
 
@@ -138,12 +124,12 @@ private:
         std::string lidar_frame;
         // 출력용: dense window·feature에 쓰는 클라우드와 그 pose. deskew면 스캔 끝 기준 보정본과 스캔 끝 pose.
         CloudXYZI::Ptr raw;
-        Eigen::Matrix4f T_odom_lidar = Eigen::Matrix4f::Identity();
+        Pose T_odom_lidar;
         // 정합용: 다음 프레임의 target과 속도 계산에 쓰는 클라우드와 정합 pose.
         // deskew=false 또는 deskew_mode=cv면 raw/T_odom_lidar와 같다.
         // deskew_mode=twopass면 보정 안 한 스캔과 그 정합 pose(스캔 중간 pose).
         CloudXYZI::Ptr reg;
-        Eigen::Matrix4f T_reg = Eigen::Matrix4f::Identity();
+        Pose T_reg;
     };
 
     struct LatencyRecord
@@ -224,7 +210,7 @@ private:
 
     int callback_count_ = 0;
     std::deque<Frame> frames_;
-    Eigen::Matrix4f last_delta_ = Eigen::Matrix4f::Identity();
+    Pose last_delta_;
     // last_delta_가 "직전 두 프레임의 정합 결과"로 채워졌는지 여부.
     // frames_ 버퍼 크기(max(window, submap))와 무관하게 판단해야 한다.
     // window=submap=1이면 버퍼가 항상 1장이라 frames_.size()>=2 조건으로는
@@ -686,12 +672,12 @@ private:
 
     // raw LiDAR cloud를 T_odom_lidar로 변환함
     CloudXYZI::Ptr transformCloud(const CloudXYZI::Ptr &cloud,
-                                  const Eigen::Matrix4f &T) const
+                                  const Pose &T) const
     {
         CloudXYZI::Ptr transformed(new CloudXYZI());
         // pcl 라이브러리 -> 입력, 출력, 변환 pose
         // 입력: LiDAR 좌표계 포인트, 출력: odom 좌표계 포인트
-        pcl::transformPointCloud(*cloud, *transformed, T);
+        pcl::transformPointCloud(*cloud, *transformed, T.matrix4f());
         // transformPointCloud (const pcl::PointCloud<PointT> &cloud_in, 
         //                pcl::PointCloud<PointT> &cloud_out, 
         //                const Eigen::Vector3f &offset, 
@@ -737,14 +723,14 @@ private:
     // 3. 이전 pose로 initial guess 생성
     // 4. small-GICP 정합 → 현재 스캔의 정합 pose T_reg
     // ok: 정합을 실제로 했으면 true (첫 프레임, 점 부족이면 false)
-    Eigen::Matrix4f estimatePose(const CloudXYZI::Ptr &raw,
+    Pose estimatePose(const CloudXYZI::Ptr &raw,
                                  const ros::Time &stamp,
                                  LatencyRecord &latency,
                                  bool &ok)
     {
         ok = false;
         if (frames_.empty()) // 과거 프레임이 없으면
-            return Eigen::Matrix4f::Identity(); // 첫 LiDAR 위치를 odom 원점으로 정의
+            return Pose(); // 첫 LiDAR 위치를 odom 원점으로 정의
 
         TimePoint stage_start = SteadyClock::now();
         CloudXYZ::Ptr target = buildRegistrationSubmap(); // target 구성 -> 과거 프레임들을 odom 좌표계로 합친 submap
@@ -771,7 +757,7 @@ private:
             return frames_.back().T_reg; // 정합에 필요한 포인트 수가 너무 적으면, 직전 pose 재사용
         }
 
-        Eigen::Matrix4f guess = frames_.back().T_reg;     // Initial guess 기본값 - 직전 pose
+        Pose guess = frames_.back().T_reg;     // Initial guess 기본값 - 직전 pose
         if (use_constant_velocity_guess_ && has_last_delta_)     // 등속도 모델: 직전 정합에서 구한 이동량이 있으면
             guess = last_delta_ * frames_.back().T_reg;   // last_delta_: 직전 두 pose 간 변화량 (직전 이동량이 다음 프레임에도 반복 가정)
 
@@ -799,7 +785,7 @@ private:
         stage_start = SteadyClock::now();
         const small_gicp::RegistrationResult result =
             small_gicp::align(target_points, source_points,
-                              matrixToIsometry(guess), setting);
+                              guess.isometry(), setting);
         stage_end = SteadyClock::now();
 
         latency.small_gicp_align_ms = elapsedMs(stage_start, stage_end);
@@ -807,8 +793,8 @@ private:
         latency.registration_inliers = result.num_inliers;
         latency.registration_error = result.error;
 
-        const Eigen::Matrix4f final_pose =
-            isometryToMatrix(result.T_target_source); // result.T_target_source가 바로 T_odom_lidar
+        const Pose final_pose(
+            result.T_target_source); // result.T_target_source가 바로 T_odom_lidar
         ROS_INFO_STREAM_THROTTLE(
             1.0,
             "[scan_matching_accumulator] stamp=" << stamp
@@ -940,7 +926,7 @@ private:
 
         // 정합 pose 추정 (cv: 스캔 끝 pose, twopass: 스캔 중간 pose)
         bool reg_ok = false;
-        const Eigen::Matrix4f T_reg = estimatePose(reg, stamp, latency, reg_ok);
+        const Pose T_reg = estimatePose(reg, stamp, latency, reg_ok);
 
         // 속도 갱신: 직전 프레임 → 이번 프레임의 정합 pose 차이
         //   cv: 다음 프레임 보정에 쓴다. 정합 실패면 속도를 모르므로 다음 프레임은 보정 안 함.
@@ -950,8 +936,8 @@ private:
             const double dt = frames_.empty() ? 0.0 : (stamp - frames_.back().stamp).toSec();
             if (reg_ok && dt > 1e-3)
             {
-                const Eigen::Isometry3d T_prev(frames_.back().T_reg.cast<double>());
-                const Eigen::Isometry3d T_curr(T_reg.cast<double>());
+                const Eigen::Isometry3d T_prev = frames_.back().T_reg.isometry();
+                const Eigen::Isometry3d T_curr = T_reg.isometry();
                 last_twist_rate_ = se3Log(T_prev.inverse() * T_curr) / dt;
                 has_last_twist_ = true;
             }
@@ -963,14 +949,14 @@ private:
 
         // 출력 클라우드·pose (dense window → feature, localizer 입력)
         CloudXYZI::Ptr raw = reg;
-        Eigen::Matrix4f T_odom_lidar = T_reg;
+        Pose T_odom_lidar = T_reg;
         if (apply_deskew && deskew_twopass_ && has_last_twist_)
         {
             stage_start = SteadyClock::now();
             raw = deskewAndCrop(scan, &last_twist_rate_);
             // 클라우드(기준 시각)와 pose의 시각을 맞춘다: 스캔 중간 pose → 기준 시각 pose
             // (deskew_ref=mid이면 외삽량 0)
-            T_odom_lidar = T_reg * isometryToMatrix(small_gicp::se3_exp(
+            T_odom_lidar = T_reg * Pose(small_gicp::se3_exp(
                 (deskew_ref_time_ - kRegPoseTime) * scan_period_ * last_twist_rate_));
             latency.deskew_applied = 1;
             for (int i = 0; i < 6; ++i)
@@ -978,10 +964,10 @@ private:
             latency.preprocess_ms += elapsedMs(stage_start, SteadyClock::now());
         }
         {
-            const Eigen::Matrix3d Rm = T_odom_lidar.block<3, 3>(0, 0).cast<double>();
-            latency.pose_xyz_rpy[0] = T_odom_lidar(0, 3);
-            latency.pose_xyz_rpy[1] = T_odom_lidar(1, 3);
-            latency.pose_xyz_rpy[2] = T_odom_lidar(2, 3);
+            const Eigen::Matrix3d Rm = T_odom_lidar.q.toRotationMatrix();
+            latency.pose_xyz_rpy[0] = T_odom_lidar.t(0);
+            latency.pose_xyz_rpy[1] = T_odom_lidar.t(1);
+            latency.pose_xyz_rpy[2] = T_odom_lidar.t(2);
             // ZYX (R = Rz(yaw) Ry(pitch) Rx(roll))
             latency.pose_xyz_rpy[3] = std::atan2(Rm(2, 1), Rm(2, 2));
             latency.pose_xyz_rpy[4] = -std::asin(std::max(-1.0, std::min(1.0, Rm(2, 0))));
@@ -1012,9 +998,9 @@ private:
 
         // pose 발행
         stage_start = SteadyClock::now();
-        pose_pub_.publish(poseMsgFromMatrix(T_odom_lidar,
-                                            stamp,
-                                            odom_frame_));
+        pose_pub_.publish(poseMsgFromPose(T_odom_lidar,
+                                          stamp,
+                                          odom_frame_));
         stage_end = SteadyClock::now();
         latency.pose_publish_ms = elapsedMs(stage_start, stage_end);
 

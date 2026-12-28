@@ -49,6 +49,8 @@
 #include <small_gicp/registration/registration_helper.hpp>
 #include <small_gicp/ann/gaussian_voxelmap.hpp>
 
+#include "pose.hpp"
+
 #include <tf2_ros/transform_broadcaster.h>
 #include <geometry_msgs/TransformStamped.h>
 #include <nav_msgs/Path.h>
@@ -705,13 +707,13 @@ private:
                  Eigen::AngleAxisd(init_pitch_, Eigen::Vector3d::UnitY()) *
                  Eigen::AngleAxisd(init_roll_, Eigen::Vector3d::UnitX()))
                     .toRotationMatrix();
-            T_map_odom_ = T_map_lidar_init * T_odom_lidar.inverse();
+            T_map_odom_ = online_static_feature::Pose(T_map_lidar_init * T_odom_lidar.inverse());
             initialized_ = true;
         }
 
         // Initial guess 설정
         // 매 프레임 직전에 성공했던 T_map_odom을 다음 map matching의 초기값으로 사용
-        const Eigen::Isometry3d prediction = T_map_odom_;
+        const Eigen::Isometry3d prediction = T_map_odom_.isometry();
 
         double fitness = -1.0;
         bool converged = false;
@@ -753,7 +755,7 @@ private:
                               corr_trans > max_correction_trans_ ||
                               corr_rot_deg > max_correction_rot_deg_;
         if (!rejected)
-            T_map_odom_ = T_map_odom_new;
+            T_map_odom_ = online_static_feature::Pose(T_map_odom_new);
         else
             ROS_WARN_THROTTLE(2.0,
                 "[map_localizer] correction rejected (conv=%d, dt=%.2fm, dr=%.1fdeg)",
@@ -819,7 +821,8 @@ private:
     {
         frame_count_++;
         // 스캔 매칭으로 구한 오도메트리 pose에 맵 매칭으로 구한 최종 변환을 곱해서 map pose를 구함
-        const Eigen::Isometry3d T_map_lidar = T_map_odom_ * T_odom_lidar;
+        const Eigen::Isometry3d T_map_odom = T_map_odom_.isometry();
+        const Eigen::Isometry3d T_map_lidar = T_map_odom * T_odom_lidar;
 
         // 궤적 누적: intensity에 frame index를 담아 시간 순서를 남긴다.
         if (!traj_pcd_path_.empty())
@@ -833,7 +836,7 @@ private:
         }
 
         map_pose_pub_.publish(isometryToPoseMsg(T_map_lidar, stamp, map_frame_id_));
-        map_odom_pub_.publish(isometryToPoseMsg(T_map_odom_, stamp, map_frame_id_));
+        map_odom_pub_.publish(isometryToPoseMsg(T_map_odom, stamp, map_frame_id_));
 
         // 오도메트리 좌표계의 accumulator / feature cloud를 Rviz의 맵 프레임에서 볼 수 있음
         if (publish_tf_) // map -> odom TF 발행
@@ -842,11 +845,10 @@ private:
             tf_msg.header.stamp = stamp;
             tf_msg.header.frame_id = map_frame_id_;
             tf_msg.child_frame_id = odom_frame_id_;
-            tf_msg.transform.translation.x = T_map_odom_.translation().x();
-            tf_msg.transform.translation.y = T_map_odom_.translation().y();
-            tf_msg.transform.translation.z = T_map_odom_.translation().z();
-            Eigen::Quaterniond q(T_map_odom_.linear());
-            q.normalize();
+            tf_msg.transform.translation.x = T_map_odom_.t.x();
+            tf_msg.transform.translation.y = T_map_odom_.t.y();
+            tf_msg.transform.translation.z = T_map_odom_.t.z();
+            const Eigen::Quaterniond &q = T_map_odom_.q;
             tf_msg.transform.rotation.w = q.w();
             tf_msg.transform.rotation.x = q.x();
             tf_msg.transform.rotation.y = q.y();
@@ -866,7 +868,7 @@ private:
         {
             CloudXYZ aligned;
             pcl::transformPointCloud(*source, aligned,
-                                     T_map_odom_.matrix().cast<float>());
+                                     T_map_odom_.matrix4f());
             sensor_msgs::PointCloud2 msg;
             pcl::toROSMsg(aligned, msg);
             msg.header.stamp = stamp;
@@ -878,11 +880,11 @@ private:
             return;
         double roll, pitch, yaw;
         rpyFromIsometry(T_map_lidar, roll, pitch, yaw);
-        const Eigen::Isometry3d delta = prediction.inverse() * T_map_odom_;
+        const Eigen::Isometry3d delta = prediction.inverse() * T_map_odom;
         double droll, dpitch, dyaw;
         rpyFromIsometry(delta, droll, dpitch, dyaw);
         double mo_roll, mo_pitch, mo_yaw;
-        rpyFromIsometry(T_map_odom_, mo_roll, mo_pitch, mo_yaw);
+        rpyFromIsometry(T_map_odom, mo_roll, mo_pitch, mo_yaw);
         const Eigen::Isometry3d delta_lidar = T_odom_lidar.inverse() * delta * T_odom_lidar;
         double dl_roll, dl_pitch, dl_yaw;
         rpyFromIsometry(delta_lidar, dl_roll, dl_pitch, dl_yaw);
@@ -982,7 +984,7 @@ private:
     std::shared_ptr<small_gicp::KdTree<small_gicp::PointCloud>> sg_target_tree_;
     small_gicp::GaussianVoxelMap::Ptr sg_target_voxelmap_;  // VGICP 전용 캐시
 
-    Eigen::Isometry3d T_map_odom_ = Eigen::Isometry3d::Identity();
+    online_static_feature::Pose T_map_odom_;  // 저장은 단위 쿼터니언(double)
     bool initialized_ = false;
 
     std::ofstream log_;
