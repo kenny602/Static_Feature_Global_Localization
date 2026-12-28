@@ -48,7 +48,10 @@
 #include <small_gicp/ann/kdtree_omp.hpp>
 #include <small_gicp/registration/registration_helper.hpp>
 #include <small_gicp/ann/gaussian_voxelmap.hpp>
+#include <small_gicp/util/downsampling_omp.hpp>
+#include <small_gicp/util/normal_estimation_omp.hpp>
 
+#include "class_weighted_gicp.hpp"
 #include "pose.hpp"
 
 #include <tf2_ros/transform_broadcaster.h>
@@ -58,6 +61,7 @@
 
 #include <Eigen/Geometry>
 
+#include <algorithm>
 #include <cerrno>
 #include <cstring>
 #include <deque>
@@ -332,6 +336,18 @@ private:
         // true 면 small_gicp 가 수렴 판정을 못 준 프레임도 버린다(예전 동작).
         // false = small_gicp 원본에 가까운 동작.
         pnh_.param("reject_on_not_converged", reject_on_not_converged_, false);
+
+        // [저널 2번] 수직/수평 역비율 정합 가중치
+        pnh_.param("use_class_weight", use_class_weight_, false);
+        if (use_class_weight_ &&
+            (source_mode_ != "static" || source_voxel_leaf_ > 0.0 ||
+             (matcher_type_ != "vgicp" && matcher_type_ != "gicp")))
+        {
+            ROS_WARN("[map_localizer] use_class_weight needs source_mode=static, "
+                     "matcher vgicp|gicp and source_voxel_leaf=0 -> disabled");
+            use_class_weight_ = false;
+        }
+        ROS_INFO("[map_localizer] class weight: %s", use_class_weight_ ? "on" : "off");
 
         // cloud와 odom pose의 stamp 허용 차이. 둘 다 같은 입력 스캔의 stamp를 그대로 쓰므로
         // 원래 0이어야 하고, 0.02 s는 여유값이다. (odom_stamp_tolerance는 더 이상 쓰지 않는다)
@@ -638,7 +654,9 @@ private:
              // 보정량을 센서 위치에서 표현한 값: (C_prev O_t)^-1 (C_new O_t) = O_t^-1 delta O_t.
              // corr_dx/dy 는 odom 원점 기준이라 원점에서 멀어질수록 회전 보정이 지렛대로
              // 섞여 들어간다. 프레임간 jitter 지표는 이 열을 쓸 것.
-             << "corr_lidar_dx,corr_lidar_dy,corr_lidar_dz,corr_lidar_dyaw\n";
+             << "corr_lidar_dx,corr_lidar_dy,corr_lidar_dz,corr_lidar_dyaw,"
+             // [저널 2번] 축약 이후 클래스별 점 수와 적용한 가중치 (끄면 0,0,1,1)
+             << "n_vertical,n_horizontal,w_vertical,w_horizontal\n";
         ROS_INFO_STREAM("[map_localizer] log: " << log_csv_path_);
     }
 
@@ -666,7 +684,32 @@ private:
                            const geometry_msgs::PoseStamped::ConstPtr &odom_msg)
     {
         CloudXYZ::Ptr source(new CloudXYZ());
-        pcl::fromROSMsg(*msg, *source);
+        source_labels_.clear();
+        if (use_class_weight_)
+        {
+            const bool has_label = std::any_of(
+                msg->fields.begin(), msg->fields.end(),
+                [](const sensor_msgs::PointField &f) { return f.name == "intensity"; });
+            if (has_label)
+            {
+                pcl::PointCloud<pcl::PointXYZI> labeled;
+                pcl::fromROSMsg(*msg, labeled);
+                source->reserve(labeled.size());
+                source_labels_.reserve(labeled.size());
+                for (const auto &p : labeled.points)
+                {
+                    source->push_back(pcl::PointXYZ(p.x, p.y, p.z));
+                    source_labels_.push_back(static_cast<int>(p.intensity));
+                }
+            }
+            else
+            {
+                ROS_WARN_THROTTLE(5.0, "[map_localizer] use_class_weight is on but the "
+                                       "cloud has no label -> unweighted");
+            }
+        }
+        if (source_labels_.empty())
+            pcl::fromROSMsg(*msg, *source);
         process(source, msg->header.stamp, poseMsgToIsometry(odom_msg->pose));
     }
 
@@ -779,6 +822,50 @@ private:
         return ndt_.hasConverged();
     }
 
+    // [저널 2번] 클래스별로 축약한 뒤 합치고, 축약 이후 점 수로 가중치를 정한다.
+    // 공분산은 가중치를 끈 경로와 같이 합친 클라우드의 이웃으로 추정한다.
+    small_gicp::PointCloud::Ptr preprocessByClass(const CloudXYZ &source)
+    {
+        std::vector<Eigen::Vector4f> vertical, horizontal;
+        for (size_t i = 0; i < source.size(); ++i)
+        {
+            const auto &p = source[i];
+            if (!pcl::isFinite(p))
+                continue;
+            auto &dst = (source_labels_[i] == online_static_feature::kClassHorizontal)
+                            ? horizontal : vertical;
+            dst.emplace_back(p.x, p.y, p.z, 1.0f);
+        }
+        auto ds = [&](const std::vector<Eigen::Vector4f> &pts) {
+            return small_gicp::voxelgrid_sampling_omp(
+                small_gicp::PointCloud(pts), sg_downsample_resolution_, sg_num_threads_);
+        };
+        const auto v = ds(vertical);
+        const auto h = ds(horizontal);
+        n_vertical_ = v->size();
+        n_horizontal_ = h->size();
+        class_weights_ = online_static_feature::inverseRatioWeights(
+            n_vertical_, n_horizontal_);
+
+        auto merged = std::make_shared<small_gicp::PointCloud>();
+        merged->resize(n_vertical_ + n_horizontal_);
+        point_weights_.resize(merged->size());
+        for (size_t i = 0; i < n_vertical_; ++i)
+        {
+            merged->point(i) = v->point(i);
+            point_weights_[i] = class_weights_.vertical;
+        }
+        for (size_t i = 0; i < n_horizontal_; ++i)
+        {
+            merged->point(n_vertical_ + i) = h->point(i);
+            point_weights_[n_vertical_ + i] = class_weights_.horizontal;
+        }
+        small_gicp::KdTree<small_gicp::PointCloud> tree(merged);
+        small_gicp::estimate_normals_covariances_omp(*merged, tree, sg_num_neighbors_,
+                                                     sg_num_threads_);
+        return merged;
+    }
+
     // Small-GICP일때 map matching 함수
     bool alignSmallGicp(const CloudXYZ::Ptr &source,
                         const Eigen::Isometry3d &guess,
@@ -786,18 +873,31 @@ private:
                         double &preprocess_ms, size_t &src_points_used)
     {
         const auto t_pre = SteadyClock::now();
-        const auto source_vec = cloudToVec4f(*source);
-        auto [sg_source, sg_source_tree] =
-            small_gicp::preprocess_points(source_vec, sg_downsample_resolution_,
-                                          sg_num_neighbors_, sg_num_threads_);
+        const bool weighted = use_class_weight_ && source_labels_.size() == source->size();
+        n_vertical_ = n_horizontal_ = 0;
+        class_weights_ = online_static_feature::ClassWeights();
+        small_gicp::PointCloud::Ptr sg_source;
+        if (weighted)
+            sg_source = preprocessByClass(*source);
+        else
+            sg_source = small_gicp::preprocess_points(
+                cloudToVec4f(*source), sg_downsample_resolution_,
+                sg_num_neighbors_, sg_num_threads_).first;
         preprocess_ms = elapsedMs(t_pre, SteadyClock::now());
         src_points_used = sg_source->size();
-        (void)sg_source_tree;
         // VGICP는 GaussianVoxelMap 전용 오버로드를, 나머지(GICP/ICP/PLANE_ICP)는
         // target KD-tree 오버로드를 호출해야 한다. tree 오버로드에 VGICP를 넘기면
         // small_gicp가 identity를 반환하므로 반드시 분기한다.
         small_gicp::RegistrationResult res;
-        if (sg_setting_.type == small_gicp::RegistrationSetting::VGICP)
+        if (weighted && sg_setting_.type == small_gicp::RegistrationSetting::VGICP)
+            res = online_static_feature::alignClassWeighted(
+                *sg_target_voxelmap_, *sg_source, *sg_target_voxelmap_,
+                point_weights_, guess, sg_setting_, -1.0);
+        else if (weighted)
+            res = online_static_feature::alignClassWeighted(
+                *sg_target_, *sg_source, *sg_target_tree_, point_weights_, guess,
+                sg_setting_, sg_max_corr_dist_ * sg_max_corr_dist_);
+        else if (sg_setting_.type == small_gicp::RegistrationSetting::VGICP)
             res = small_gicp::align(*sg_target_voxelmap_, *sg_source,
                                     guess, sg_setting_);
         else
@@ -805,6 +905,7 @@ private:
                                     guess, sg_setting_);
         result = res.T_target_source;
         // small_gicp fitness 대용: 평균 residual error
+        // 가중치를 켜면 가중 잔차의 평균이라, 끈 실행의 fitness와 직접 비교하지 말 것.
         fitness = (res.num_inliers > 0)
                       ? res.error / static_cast<double>(res.num_inliers)
                       : std::numeric_limits<double>::max();
@@ -909,7 +1010,9 @@ private:
              << delta_lidar.translation().x() << ','
              << delta_lidar.translation().y() << ','
              << delta_lidar.translation().z() << ','
-             << dl_yaw << '\n';
+             << dl_yaw << ','
+             << n_vertical_ << ',' << n_horizontal_ << ','
+             << class_weights_.vertical << ',' << class_weights_.horizontal << '\n';
         log_.flush();
     }
 
@@ -973,6 +1076,14 @@ private:
     double sg_voxel_resolution_ = 1.0;
     double max_correction_trans_ = 2.0, max_correction_rot_deg_ = 10.0;
     bool reject_on_not_converged_ = false;
+
+    // [저널 2번] 수직/수평 역비율 정합 가중치
+    bool use_class_weight_ = false;
+    std::vector<int> source_labels_;       // source 점별 라벨 (켰을 때만)
+    std::vector<double> point_weights_;    // 축약 이후 점별 가중치
+    size_t n_vertical_ = 0, n_horizontal_ = 0;
+    online_static_feature::ClassWeights class_weights_;
+
     int min_source_points_ = 50;
     double odom_sync_slop_sec_ = 0.02;
     int sync_queue_size_ = 20;

@@ -319,6 +319,15 @@ private:
                    params_.classify_num_threads);
         pnh_.param("voxel_num_threads", params_.voxel_num_threads,
                    params_.voxel_num_threads);
+
+        // [저널 2번] 스위치는 map_localizer/use_class_weight 하나다. 켜져 있으면
+        // scan_static_features 를 XYZI 로 발행하고 intensity 에 라벨을 싣는다.
+        bool use_class_weight = false;
+        nh_.param("map_localizer/use_class_weight", use_class_weight, false);
+        params_.label_voxel_class =
+            use_class_weight && !params_.use_feature_classification;
+        ROS_INFO_STREAM("[online_static_feature] vertical/horizontal label: "
+                        << (params_.label_voxel_class ? "on" : "off"));
     }
 
     template <typename T>
@@ -862,7 +871,10 @@ private:
         else
         {
             // colored(XYZRGB)와 plane/corner 분리 발행을 건너뛴다.
-            publishXYZCloud(planes, static_feature_pub_, stamp);      // 발행 토픽 : scan_static_features
+            if (params_.label_voxel_class)
+                publishLabeledCloud(colored, static_feature_pub_, stamp); // intensity = 1 수평, 2 수직
+            else
+                publishXYZCloud(planes, static_feature_pub_, stamp);  // 발행 토픽 : scan_static_features
         }
         stage_end = SteadyClock::now();
         timing.publish_features_ms = elapsedMs(stage_start, stage_end);
@@ -986,6 +998,31 @@ private:
             return;
         sensor_msgs::PointCloud2 msg;
         pcl::toROSMsg(*cloud, msg);
+        msg.header.stamp = stamp;
+        msg.header.frame_id = map_frame_;
+        pub.publish(msg);
+    }
+
+    // a 채널의 수직/수평 라벨을 intensity로 옮겨 발행 (저널 2번)
+    void publishLabeledCloud(const pcl::PointCloud<pcl::PointXYZRGB>::Ptr &cloud,
+                             const ros::Publisher &pub,
+                             const ros::Time &stamp) const
+    {
+        if (!pub)
+            return;
+        pcl::PointCloud<pcl::PointXYZI> labeled;
+        labeled.reserve(cloud->size());
+        for (const auto &pt : cloud->points)
+        {
+            pcl::PointXYZI out;
+            out.x = pt.x;
+            out.y = pt.y;
+            out.z = pt.z;
+            out.intensity = static_cast<float>(pt.a);
+            labeled.push_back(out);
+        }
+        sensor_msgs::PointCloud2 msg;
+        pcl::toROSMsg(labeled, msg);
         msg.header.stamp = stamp;
         msg.header.frame_id = map_frame_;
         pub.publish(msg);

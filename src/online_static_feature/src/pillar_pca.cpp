@@ -414,15 +414,21 @@ pcl::PointCloud<pcl::PointXYZRGB>::Ptr classifyAllPillars(
     g_eigen_voxel_ms = 0.0;    // thread_local
     g_eigen_voxel_cnt = 0;
 
+    // ── [저널 2번] 수직/수평 라벨은 pillar 분기로 정한다. 끄면 기본값 255 ──
+    const uint8_t label_horizontal = params.label_voxel_class ? 1 : 255; // kClassHorizontal
+    const uint8_t label_vertical = params.label_voxel_class ? 2 : 255;   // kClassVertical
+
     auto addEmittedPoint = [&](const PillarKey &key,
                                int64_t voxel_k,
                                const Eigen::Vector3f &pt,
                                uint8_t r, uint8_t g, uint8_t b,
                                EmitKind kind,
-                               int ds_removed = 0) {
+                               int ds_removed = 0,
+                               uint8_t class_label = 255) {
         pcl::PointXYZRGB p;
         p.x = pt.x(); p.y = pt.y(); p.z = pt.z();
         p.r = r; p.g = g; p.b = b;
+        p.a = class_label;
         if (needs_post_filter)
         {
             emitted_points.push_back({key, voxel_k, p, kind, ds_removed});
@@ -468,9 +474,11 @@ pcl::PointCloud<pcl::PointXYZRGB>::Ptr classifyAllPillars(
         storeSurvivedVoxel(key, vox);
         if (needs_height_filter && use_height_filter)
             height_filter_voxel_keys[key].insert(vox->k_index);
+        // 이 함수로 나가는 복셀은 모두 α >= horiz_normal_thresh 를 통과했다
+        // (복셀 1개, fill_ratio 낮음, φ 탈락, S 탈락에서 살린 지면/천장).
         for (const auto &pt : vox->points)
             addEmittedPoint(key, vox->k_index, pt, 255, 255, 255,
-                            EmitKind::PLANAR);
+                            EmitKind::PLANAR, 0, label_horizontal);
     };
  
     // ── 공통 헬퍼: voxel normal과 z축 내적 (α) ──────────────────────────────
@@ -728,12 +736,20 @@ pcl::PointCloud<pcl::PointXYZRGB>::Ptr classifyAllPillars(
         if (!params.use_feature_classification)
         {
             const auto t_emit0 = ProfClock::now();
+            // 끝까지 통과한 pillar = 수직. 단 지면 복셀(k_min)까지 통째로 보존되므로
+            // k_min 만 α 를 확인해 수평이면 수평으로 둔다.
+            const int64_t k_bottom =
+                params.label_voxel_class ? kMinOfPillar(*ptr) : 0;
             for (const auto *vox : ptr->voxels)
             {
                 if (!vox) continue;
+                const bool is_ground =
+                    params.label_voxel_class && vox->k_index == k_bottom &&
+                    alphaOfVoxel(vox) >= params.horiz_normal_thresh;
+                const uint8_t label = is_ground ? label_horizontal : label_vertical;
                 for (const auto &pt : vox->points)
                     addEmittedPoint(kv.first, vox->k_index, pt, 255, 255, 255,
-                                    EmitKind::PLANAR);
+                                    EmitKind::PLANAR, 0, label);
             }
             prof_emit_ms += ProfMs(ProfClock::now() - t_emit0).count();
             continue;

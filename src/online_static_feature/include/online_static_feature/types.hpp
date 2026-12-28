@@ -265,6 +265,11 @@ struct ClassifyParams
     // 하는 현재 단계에서는 0으로 두어 불필요한 연산을 피할 수 있다.
     int    use_feature_classification = 1;
 
+    // --- [저널 2번] 수직/수평 라벨 ---
+    // true면 출력 점의 a 채널에 pillar 분기 기준 라벨(1 수평, 2 수직)을 싣는다.
+    // 온라인 노드만 켠다. false면 출력이 기존과 같다(지도 batch 노드 포함).
+    bool   label_voxel_class = false;
+
     // --- classifyAllPillars OpenMP 스레드 수 ---
     // pillar는 서로 독립이라 병렬 실행이 안전하다.
     // 같은 머신에서 accumulator(num_threads)와 map_localizer(sg_num_threads)가
