@@ -34,13 +34,36 @@
   <arg name="map_pcd_path"          default="" />
   <arg name="map_pcd_path2"         default="" />
   <arg name="feature_window_frames" default="" />
+  <!-- accumulator 스캔 내 운동 왜곡 보정(true|false). 비우면 yaml 값. -->
+  <arg name="deskew" default="" />
+  <!-- deskew 방식(cv | twopass). 비우면 yaml 값. -->
+  <arg name="deskew_mode" default="" />
+  <!-- deskew 기준 시각(end | mid). 비우면 yaml 값. -->
+  <arg name="deskew_ref" default="" />
+
+  <!-- 재생할 bag. 파일 이름 또는 전체 경로. .bag 을 뗀 이름으로 localization.yaml 의
+       map_localizer/init_poses 에서 초기 pose 를 고른다. 비우면 yaml 의 init_x.. (LAS/Isaac 설정용).
+       noeun_20250813_ros1 | my_camera_bag_20250919_ros1 | demo26_noeun_20260821_ros1 -->
+  <!-- <arg name="bag" default="my_camera_bag_20250919_ros1.bag" />
+  <arg name="bag_name" value="$(eval bag.split('/')[-1][:-4] if bag.endswith('.bag') else bag.split('/')[-1])" /> -->
+  <arg name="bag" default="noeun_20250813_ros1.bag" />
+  <arg name="bag_name" value="$(eval bag.split('/')[-1][:-4] if bag.endswith('.bag') else bag.split('/')[-1])" />
+  <!-- <arg name="bag" default="noeun_20250813_ros1.bag" />
+  <arg name="bag_name" value="$(eval bag.split('/')[-1][:-4] if bag.endswith('.bag') else bag.split('/')[-1])" /> -->
 
   <arg name="source_mode"  default="static" />  <!-- features | static | accumulated -->
-  <arg name="matcher_type" default="vgicp" />        <!-- ndt | gicp | vgicp | icp | plane_icp -->
+  <arg name="matcher_type" default="vgicp" />          <!-- ndt | ndt_cuda_d2d | ndt_cuda_p2d (GPU) | gicp | vgicp | icp | plane_icp -->
   <!-- <arg name="output_dir"
-       default="/home/rain/online_static_feature_ws/output/map_localizer/ETRI_LAS_EVAL/static_point/small_gicp/TRACK024/3frame/chunk08_50cm" /> -->
+       default="/home/rain/MAV_journal_ws/output/map_localizer/ETRI_LAS_EVAL/static_point/small_gicp/TRACK024/3frame/chunk08_50cm" /> -->
+  <!-- 결과 폴더는 source_mode로 자동 결정된다:
+         accumulated -> <output_root>/raw_point
+         static      -> <output_root>/static_point
+         features    -> <output_root>/features_point
+       output_dir를 직접 주면(스크립트 등) 그 값을 그대로 쓴다. -->
+  <arg name="output_root"
+       default="/home/rain/MAV_journal_ws/output/map_localizer/ETRI_노은역/forICRA/250813_bag/jaehyun_try" />
   <arg name="output_dir"
-       default="/home/rain/online_static_feature_ws/output/map_localizer/ETRI_노은역/forICRA/static_point" />
+       default="$(eval output_root + '/' + ('raw_point' if source_mode == 'accumulated' else source_mode + '_point'))" />
 
   <!-- 데이터셋별 설정 파일. bag(노은역) = localization.yaml,
        LAS 트랙 평가 = localization_las.yaml (input_topic 과 map_pcd_path 가 다르다).
@@ -56,6 +79,9 @@
   <node pkg="online_static_feature" type="scan_matching_accumulator_node"
         name="scan_matching_accumulator_node" output="screen">
     <param name="latency_log_path" value="$(arg output_dir)/accumulator_latency.csv" />
+    <param name="deskew" value="$(arg deskew)" unless="$(eval deskew == '')" />
+    <param name="deskew_mode" value="$(arg deskew_mode)" unless="$(eval deskew_mode == '')" />
+    <param name="deskew_ref" value="$(arg deskew_ref)" unless="$(eval deskew_ref == '')" />
   </node>
 
   <!-- static feature 추출: accumulated 조건에서는 기동하지 않는다.
@@ -80,10 +106,13 @@
   </node>
 
   <!-- scan-to-map localization -->
+  <!-- clear_params: roscore를 계속 띄워 둔 채 여러 번 실행할 때, 예전 실행에서 남은
+       map_pcd_path 등이 파라미터 서버에 남아 맵 자동 선택을 덮어쓰는 것을 막는다. -->
   <node pkg="online_static_feature" type="map_localizer_node"
-        name="map_localizer" output="screen">
+        name="map_localizer" output="screen" clear_params="true">
     <param name="matcher_type" value="$(arg matcher_type)" />
     <param name="source_mode"  value="$(arg source_mode)" />
+    <param name="bag_name"     value="$(arg bag_name)" unless="$(eval bag_name == '')" />
     <!-- rosparam 으로 로드된 yaml 값을 param 이 덮어쓴다(-99999 면 건드리지 않음) -->
     <param name="init_x"     value="$(arg init_x)"     unless="$(eval init_x     == -99999)" />
     <param name="init_y"     value="$(arg init_y)"     unless="$(eval init_y     == -99999)" />

@@ -48,8 +48,8 @@ public:
         initLatencyLog();        // latency CSV chrlghk
 
         // 입력 2개(cloud / pose)의 subscriber 각각 연결
-        cloud_sub_.subscribe(nh_, cloud_topic_, 1); // cloud_topic : /scan_matching_accumulator_node/dense_window_cloud
-        pose_sub_.subscribe(nh_, pose_topic_, 10);  // pose_topic  : /scan_matching_accumulator_node/scan_matching_pose
+        cloud_sub_.subscribe(nh_, cloud_topic_, 20); // cloud_topic : /scan_matching_accumulator_node/dense_window_cloud
+        pose_sub_.subscribe(nh_, pose_topic_, 20);  // pose_topic  : /scan_matching_accumulator_node/scan_matching_pose
         
         // ApproximateTime synchronizer 설정
         sync_.setMaxIntervalDuration(ros::Duration(sync_slop_sec_));
@@ -173,9 +173,9 @@ private:
     std::string local_origin_mode_ = "none";
     std::string origin_las_path_;
     std::string save_feature_history_path_ =
-        "/home/rain/online_static_feature_ws/output/online_static_features.pcd";
+        "/home/rain/MAV_journal_ws/output/online_static_features.pcd";
     std::string latency_log_path_ =
-        "/home/rain/online_static_feature_ws/output/online_static_feature_latency.csv";
+        "/home/rain/MAV_journal_ws/output/online_static_feature_latency.csv";
 
     int window_frames_ = 3;
     int publish_every_n_frames_ = 1;
@@ -193,6 +193,9 @@ private:
     double local_origin_y_ = 0.0;
     double local_origin_z_ = 0.0;
     Eigen::Vector3f local_origin_ = Eigen::Vector3f::Zero();
+    // 최신 동기화 pose의 센서 위치. 포인트와 같은 좌표계(local_origin 차감 포함).
+    // [저널 1번] 거리 적응 점유율 기준에서 기둥 거리 r 계산에 쓴다.
+    Eigen::Vector3f sensor_pos_ = Eigen::Vector3f::Zero();
 
     ClassifyParams params_;
 
@@ -293,6 +296,9 @@ private:
         pnh_.param("H_min_voxel", params_.H_min_voxel, params_.H_min_voxel);
         pnh_.param("fill_ratio_thresh", params_.fill_ratio_thresh, params_.fill_ratio_thresh);
         pnh_.param("horiz_normal_thresh", params_.horiz_normal_thresh, params_.horiz_normal_thresh);
+        pnh_.param("use_range_adaptive_fill", params_.use_range_adaptive_fill,
+                   params_.use_range_adaptive_fill);
+        pnh_.param("vert_ang_res_deg", params_.vert_ang_res_deg, params_.vert_ang_res_deg);
         pnh_.param("use_floor_height_filter", params_.use_floor_height_filter, params_.use_floor_height_filter);
         pnh_.param("floor_height_radius", params_.floor_height_radius, params_.floor_height_radius);
         pnh_.param("floor_height_max", params_.floor_height_max, params_.floor_height_max);
@@ -313,6 +319,15 @@ private:
                    params_.classify_num_threads);
         pnh_.param("voxel_num_threads", params_.voxel_num_threads,
                    params_.voxel_num_threads);
+
+        // [저널 2번] 스위치는 map_localizer/use_class_weight 하나다. 켜져 있으면
+        // scan_static_features 를 XYZI 로 발행하고 intensity 에 라벨을 싣는다.
+        bool use_class_weight = false;
+        nh_.param("map_localizer/use_class_weight", use_class_weight, false);
+        params_.label_voxel_class =
+            use_class_weight && !params_.use_feature_classification;
+        ROS_INFO_STREAM("[online_static_feature] vertical/horizontal label: "
+                        << (params_.label_voxel_class ? "on" : "off"));
     }
 
     template <typename T>
@@ -561,6 +576,12 @@ private:
         map_cloud->reserve(input_xyzi->size());
 
         const Eigen::Affine3f T_map_lidar = poseToAffine(*pose_msg);
+        // 센서 위치: transform_with_pose 여부와 무관하게 pose는 포인트와 같은
+        // 좌표계(odom)이므로 translation이 곧 센서 위치다. 포인트에 local_origin을
+        // 빼면 센서 위치에도 똑같이 뺀다. window 누적 시에는 가장 최근 프레임 기준.
+        sensor_pos_ = T_map_lidar.translation();
+        if (subtract_local_origin_)
+            sensor_pos_ -= local_origin_;
         for (const auto &pt : input_xyzi->points)
         {
             if (!std::isfinite(pt.x) || !std::isfinite(pt.y) || !std::isfinite(pt.z))
@@ -768,7 +789,8 @@ private:
             voxel_corner_cnt,
             wall_pillar_cnt,
             corner_ds_removed,
-            &classify_timing);
+            &classify_timing,
+            &sensor_pos_);
         stage_end = SteadyClock::now();
         timing.classify_pillars_ms = elapsedMs(stage_start, stage_end);
         timing.cls_pillar_math_ms = classify_timing.pillar_math_ms;
@@ -849,7 +871,10 @@ private:
         else
         {
             // colored(XYZRGB)와 plane/corner 분리 발행을 건너뛴다.
-            publishXYZCloud(planes, static_feature_pub_, stamp);      // 발행 토픽 : scan_static_features
+            if (params_.label_voxel_class)
+                publishLabeledCloud(colored, static_feature_pub_, stamp); // intensity = 1 수평, 2 수직
+            else
+                publishXYZCloud(planes, static_feature_pub_, stamp);  // 발행 토픽 : scan_static_features
         }
         stage_end = SteadyClock::now();
         timing.publish_features_ms = elapsedMs(stage_start, stage_end);
@@ -973,6 +998,31 @@ private:
             return;
         sensor_msgs::PointCloud2 msg;
         pcl::toROSMsg(*cloud, msg);
+        msg.header.stamp = stamp;
+        msg.header.frame_id = map_frame_;
+        pub.publish(msg);
+    }
+
+    // a 채널의 수직/수평 라벨을 intensity로 옮겨 발행 (저널 2번)
+    void publishLabeledCloud(const pcl::PointCloud<pcl::PointXYZRGB>::Ptr &cloud,
+                             const ros::Publisher &pub,
+                             const ros::Time &stamp) const
+    {
+        if (!pub)
+            return;
+        pcl::PointCloud<pcl::PointXYZI> labeled;
+        labeled.reserve(cloud->size());
+        for (const auto &pt : cloud->points)
+        {
+            pcl::PointXYZI out;
+            out.x = pt.x;
+            out.y = pt.y;
+            out.z = pt.z;
+            out.intensity = static_cast<float>(pt.a);
+            labeled.push_back(out);
+        }
+        sensor_msgs::PointCloud2 msg;
+        pcl::toROSMsg(labeled, msg);
         msg.header.stamp = stamp;
         msg.header.frame_id = map_frame_;
         pub.publish(msg);

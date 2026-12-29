@@ -16,9 +16,9 @@
   <arg name="publish_feature_history" default="false" />
   <arg name="save_on_shutdown_pcd" default="false" />
   <arg name="max_feature_history_points" default="2000000" />
-  <arg name="save_feature_history_path" default="/home/rain/online_static_feature_ws/output/pcd_map/LAS/nRef50_3frame.pcd" />
+  <arg name="save_feature_history_path" default="/home/rain/MAV_journal_ws/output/pcd_map/LAS/nRef50_3frame.pcd" />
   <arg name="latency_log_enabled" default="false" />
-  <arg name="latency_log_path" default="/home/rain/online_static_feature_ws/output/latency_csv/LAS/nRef50_3_frame_latency.csv" />
+  <arg name="latency_log_path" default="/home/rain/MAV_journal_ws/output/latency_csv/LAS/nRef50_3_frame_latency.csv" />
 
   <node pkg="online_static_feature"
         type="online_static_feature_node"

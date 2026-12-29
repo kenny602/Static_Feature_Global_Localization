@@ -289,7 +289,8 @@ pcl::PointCloud<pcl::PointXYZRGB>::Ptr classifyAllPillars(
     int &out_voxel_corner_count,
     int &out_wall_pillar_count,
     int &out_corner_ds_removed,
-    ClassifyTiming *timing)
+    ClassifyTiming *timing,
+    const Eigen::Vector3f *sensor_pos)
 {
     using ProfClock = std::chrono::steady_clock;
     using ProfMs = std::chrono::duration<double, std::milli>;
@@ -378,6 +379,15 @@ pcl::PointCloud<pcl::PointXYZRGB>::Ptr classifyAllPillars(
     double g_eig_ms = 0.0;
     long g_pillars = 0, g_eig_cnt = 0;
 
+    // [저널 1번] 거리 적응 점유율 기준. 센서 위치가 있을 때만 켠다.
+    const bool range_adaptive_fill =
+        params.use_range_adaptive_fill && sensor_pos != nullptr &&
+        params.vert_ang_res_deg > 0.0;
+    const double voxel_size_d = static_cast<double>(params.voxel_size);
+    const double dtheta_v_rad = params.vert_ang_res_deg * M_PI / 180.0;
+    const double sensor_x = sensor_pos ? static_cast<double>(sensor_pos->x()) : 0.0;
+    const double sensor_y = sensor_pos ? static_cast<double>(sensor_pos->y()) : 0.0;
+
     const int classify_threads = std::max(1, params.classify_num_threads);
     const size_t reserve_per_thread =
         total_input_points / static_cast<size_t>(classify_threads) + 1;
@@ -404,15 +414,21 @@ pcl::PointCloud<pcl::PointXYZRGB>::Ptr classifyAllPillars(
     g_eigen_voxel_ms = 0.0;    // thread_local
     g_eigen_voxel_cnt = 0;
 
+    // ── [저널 2번] 수직/수평 라벨은 pillar 분기로 정한다. 끄면 기본값 255 ──
+    const uint8_t label_horizontal = params.label_voxel_class ? 1 : 255; // kClassHorizontal
+    const uint8_t label_vertical = params.label_voxel_class ? 2 : 255;   // kClassVertical
+
     auto addEmittedPoint = [&](const PillarKey &key,
                                int64_t voxel_k,
                                const Eigen::Vector3f &pt,
                                uint8_t r, uint8_t g, uint8_t b,
                                EmitKind kind,
-                               int ds_removed = 0) {
+                               int ds_removed = 0,
+                               uint8_t class_label = 255) {
         pcl::PointXYZRGB p;
         p.x = pt.x(); p.y = pt.y(); p.z = pt.z();
         p.r = r; p.g = g; p.b = b;
+        p.a = class_label;
         if (needs_post_filter)
         {
             emitted_points.push_back({key, voxel_k, p, kind, ds_removed});
@@ -458,11 +474,13 @@ pcl::PointCloud<pcl::PointXYZRGB>::Ptr classifyAllPillars(
         storeSurvivedVoxel(key, vox);
         if (needs_height_filter && use_height_filter)
             height_filter_voxel_keys[key].insert(vox->k_index);
+        // 이 함수로 나가는 복셀은 모두 α >= horiz_normal_thresh 를 통과했다
+        // (복셀 1개, fill_ratio 낮음, φ 탈락, S 탈락에서 살린 지면/천장).
         for (const auto &pt : vox->points)
             addEmittedPoint(key, vox->k_index, pt, 255, 255, 255,
-                            EmitKind::PLANAR);
+                            EmitKind::PLANAR, 0, label_horizontal);
     };
- 
+
     // ── 공통 헬퍼: voxel normal과 z축 내적 (α) ──────────────────────────────
     const Eigen::Vector3d z_axis(0.0, 0.0, 1.0);
     auto alphaOfVoxel = [&z_axis](const VoxelPoints *vox) -> double {
@@ -471,7 +489,7 @@ pcl::PointCloud<pcl::PointXYZRGB>::Ptr classifyAllPillars(
             return 0.0;
         return std::fabs(vox->normal.dot(z_axis));
     };
-
+ 
     auto kMinOfPillar = [](const PillarData &pillar) -> int64_t {
         int64_t k_min = std::numeric_limits<int64_t>::max();
         for (const auto *vox : pillar.voxels)
@@ -559,8 +577,21 @@ pcl::PointCloud<pcl::PointXYZRGB>::Ptr classifyAllPillars(
             // Case 2: voxel 2개 이상
             // ────────────────────────────────────────────────────────────
  
+            // [저널 1번] o_b(r) = o_b · min(1, δ / (r·Δθ_v))
+            // 기둥 (i, j)의 중심은 voxel_map.cpp의 floor(x/δ) 규칙에 따라 (i + 0.5)·δ.
+            double fill_thresh = params.fill_ratio_thresh;
+            if (range_adaptive_fill)
+            {
+                const double cx = (static_cast<double>(kv.first.i) + 0.5) * voxel_size_d;
+                const double cy = (static_cast<double>(kv.first.j) + 0.5) * voxel_size_d;
+                const double r = std::hypot(cx - sensor_x, cy - sensor_y);
+                const double ring_gap = r * dtheta_v_rad;
+                if (ring_gap > voxel_size_d)
+                    fill_thresh *= voxel_size_d / ring_gap;
+            }
+
             // ── Case 2A: fill_ratio 높음 → φ 통계로 벽/동적 판정 ─────────
-            if (fill_ratio > params.fill_ratio_thresh)
+            if (fill_ratio > fill_thresh)
             {
                 // k_min 만 제외한 나머지 voxel 전부로 φ mean/std 계산 (표본 1개면 std=0, 평균 조건만 적용).
                 // k_max 도 포함한다: 2~3복셀 pillar도 검사를 받고, 실외에서는 천장이 k_max에 찍히는 일이 드물다.
@@ -705,12 +736,13 @@ pcl::PointCloud<pcl::PointXYZRGB>::Ptr classifyAllPillars(
         if (!params.use_feature_classification)
         {
             const auto t_emit0 = ProfClock::now();
+            // 끝까지 통과한 pillar = 모두 수직 (맨 아래 바닥 복셀 포함).
             for (const auto *vox : ptr->voxels)
             {
                 if (!vox) continue;
                 for (const auto &pt : vox->points)
                     addEmittedPoint(kv.first, vox->k_index, pt, 255, 255, 255,
-                                    EmitKind::PLANAR);
+                                    EmitKind::PLANAR, 0, label_vertical);
             }
             prof_emit_ms += ProfMs(ProfClock::now() - t_emit0).count();
             continue;

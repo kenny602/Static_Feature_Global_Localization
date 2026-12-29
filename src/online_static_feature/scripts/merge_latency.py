@@ -33,7 +33,7 @@ ACC_FILE = "accumulator_latency.csv"
 FEAT_FILE = "feature_latency.csv"
 LOC_FILE = "map_localizer.csv"
 OUT_FILE = "total.csv"
-OUT_DIR = "/home/rain/online_static_feature_ws/output/map_localizer/ETRI_노은역/static_point/small_gicp"
+OUT_DIR = "/home/rain/MAV_journal_ws/output/map_localizer/ETRI_노은역/static_point/small_gicp"
 
 # 총합에 들어가는 항목. 각 노드가 자기 알고리즘에 실제로 쓴 시간만 고른다.
 # 발행(publish) 시간은 시각화/노드간 전송 비용이라 제외한다.

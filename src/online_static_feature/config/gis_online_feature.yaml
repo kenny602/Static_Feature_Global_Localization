@@ -11,8 +11,8 @@ floor_ransac_thresh: 0.05
 floor_ransac_iters: 1000
 
 voxel_size: 0.5
-n_voxel_min: 3
-n_pillar_min: 3
+n_voxel_min: 4
+n_pillar_min: 4
 
 use_voxel_filter: 0
 voxel_s_thresh: 0.25
@@ -24,6 +24,14 @@ use_span_filter: 1
 H_min_voxel: 0
 fill_ratio_thresh: 0.4
 horiz_normal_thresh: 0.9
+
+# [저널 1번] 스캔 거리 적응 점유율 기준 (online 스캔에만 적용, 지도 batch 노드는 무관)
+#   o_b(r) = fill_ratio_thresh * min(1, voxel_size / (r * vert_ang_res))
+#   r = 기둥 중심과 센서의 수평 거리
+# vert_ang_res_deg: 노은역 bag /metadata 기준 OS-1-128, 채널 간격 평균 0.337°
+#   (0.29~0.38°). 링 간격이 voxel_size(0.5)를 넘는 거리는 약 85 m.
+use_range_adaptive_fill: 0
+vert_ang_res_deg: 0.337
 
 use_floor_height_filter: 0
 floor_height_radius: 5
@@ -84,5 +92,5 @@ origin_las_path: /home/rain/data/국토부_GIS_map/20250730072521533_gps_sorted.
 publish_feature_history: false
 feature_history_topic: feature_map_colored
 save_on_shutdown_pcd: false
-save_feature_history_path: /home/rain/online_static_feature_ws/output/pcd_map/online_static_features_20cm복셀.pcd
+save_feature_history_path: /home/rain/MAV_journal_ws/output/pcd_map/online_static_features_20cm복셀.pcd
 max_feature_history_points: 200000000

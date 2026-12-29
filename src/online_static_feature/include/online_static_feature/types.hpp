@@ -191,6 +191,16 @@ struct ClassifyParams
     double horiz_normal_thresh   = 0.8;  // α = |n̂ · ẑ| 이 이상이면 수평면 → 보존
                                          // 권장 시작값: 0.8 (약 37° 이내)
 
+    // ---- [저널 1번] 스캔 거리 적응 점유율 기준 ----------
+    // 거리 r에서 링 간격 r·Δθ_v가 복셀 크기 δ를 넘으면 벽이어도 빈 층이 생겨
+    // fill_ratio가 떨어진다. 이를 보정해 기준을 낮춘다.
+    //   o_b(r) = fill_ratio_thresh · min(1, δ / (r · Δθ_v))
+    // r = 기둥 중심과 센서 위치의 수평 거리. 센서 위치가 주어질 때만 적용되므로
+    // 스캔(online 노드)에만 걸리고 지도(batch 노드)는 그대로다.
+    // 0 = 사용 안 함(기존 동작), 1 = 사용
+    int    use_range_adaptive_fill = 0;
+    double vert_ang_res_deg        = 0.337; // [deg] Δθ_v. 노은역 bag OS-1-128 메타데이터 평균 채널 간격
+
     // ---- local floor 대비 수평 voxel 높이 필터 -------
     // 단일 voxel pillar 또는 span/fill 필터에서 바닥/천장 후보로 살아남은
     // 수평 voxel이 주변 bottom voxel median보다 일정 높이 이상이면 제거한다.
@@ -254,6 +264,11 @@ struct ClassifyParams
     // 클래스 라벨을 쓰는 registration은 future work이므로, scan-to-map 정합만
     // 하는 현재 단계에서는 0으로 두어 불필요한 연산을 피할 수 있다.
     int    use_feature_classification = 1;
+
+    // --- [저널 2번] 수직/수평 라벨 ---
+    // true면 출력 점의 a 채널에 pillar 분기 기준 라벨(1 수평, 2 수직)을 싣는다.
+    // 온라인 노드만 켠다. false면 출력이 기존과 같다(지도 batch 노드 포함).
+    bool   label_voxel_class = false;
 
     // --- classifyAllPillars OpenMP 스레드 수 ---
     // pillar는 서로 독립이라 병렬 실행이 안전하다.

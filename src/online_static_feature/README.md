@@ -32,7 +32,7 @@ Published topics are private to the node namespace by default:
 ## Build
 
 ```bash
-cd /home/rain/online_static_feature_ws
+cd /home/rain/MAV_journal_ws
 source /opt/ros/noetic/setup.bash
 catkin_make
 source devel/setup.bash
@@ -52,7 +52,7 @@ roslaunch las_pcl pcl_pub.launch
 In another terminal, run online feature extraction:
 
 ```bash
-cd /home/rain/online_static_feature_ws
+cd /home/rain/MAV_journal_ws
 source /opt/ros/noetic/setup.bash
 source devel/setup.bash
 roslaunch online_static_feature online_static_feature.launch
@@ -79,13 +79,13 @@ roslaunch online_static_feature online_static_feature.launch save_on_shutdown_pc
 The default output path is:
 
 ```bash
-/home/rain/online_static_feature_ws/output/online_static_features.pcd
+/home/rain/MAV_journal_ws/output/online_static_features.pcd
 ```
 
 Per-window latency is written as CSV while the node runs:
 
 ```bash
-/home/rain/online_static_feature_ws/output/online_static_feature_latency.csv
+/home/rain/MAV_journal_ws/output/online_static_feature_latency.csv
 ```
 
 Each row reports only the current sliding-window latency. Use

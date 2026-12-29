@@ -10,7 +10,7 @@
   <arg name="accumulator_publish_only_full_window" default="false" />
   <arg name="accumulator_latency_log_enabled" default="false" />
   <arg name="accumulator_latency_log_path"
-       default="/home/rain/online_static_feature_ws/output/latency_csv/ETRI_노은역/nRef50_1frame_accumulator.csv" />
+       default="/home/rain/MAV_journal_ws/output/latency_csv/ETRI_노은역/nRef50_1frame_accumulator.csv" />
   <arg name="registration_type" default="VGICP" />
   <arg name="registration_leaf_size" default="0.5" />
   <arg name="dense_leaf_size" default="0.0" />
@@ -25,10 +25,10 @@
   <arg name="publish_feature_history" default="false" />
   <arg name="save_on_shutdown_pcd" default="false" />
   <arg name="save_feature_history_path"
-       default="/home/rain/online_static_feature_ws/output/pcd_map/ETRI_노은역/nRef50_2frame_v6.pcd" />
+       default="/home/rain/MAV_journal_ws/output/pcd_map/ETRI_노은역/nRef50_2frame_v6.pcd" />
   <arg name="latency_log_enabled" default="false" />
   <arg name="latency_log_path"
-       default="/home/rain/online_static_feature_ws/output/latency_csv/ETRI_노은역/nRef50_1frame.csv" />
+       default="/home/rain/MAV_journal_ws/output/latency_csv/ETRI_노은역/nRef50_1frame.csv" />
   <arg name="max_feature_history_points" default="200000000" />
 
   <include file="$(find online_static_feature)/launch/scan_matching_accumulator.launch">

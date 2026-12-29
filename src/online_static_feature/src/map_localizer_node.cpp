@@ -12,7 +12,9 @@
 //     offline map with initial guess = previous T_map_odom.
 //
 // Matcher backends (param `matcher_type`):
-//   "ndt"                       -> pcl::NormalDistributionsTransform
+//   "ndt"                       -> pclomp::NormalDistributionsTransform (ndt_omp, 멀티스레드)
+//   "ndt_cuda_d2d" |
+//   "ndt_cuda_p2d"              -> GPU NDT (fast_gicp, BUILD_NDT_CUDA=ON 필요)
 //   "gicp" | "plane_icp" |
 //   "icp"  | "vgicp"            -> small_gicp (map preprocessed once)
 //
@@ -29,6 +31,7 @@
 //   ~aligned_source  sensor_msgs/PointCloud2    (debug, map frame)
 //   CSV log per frame for the precision-evaluation harness.
 
+#include <iostream>
 #include <ros/ros.h>
 #include <sensor_msgs/PointCloud2.h>
 #include <geometry_msgs/PoseStamped.h>
@@ -41,13 +44,21 @@
 #include <pcl/point_types.h>
 #include <pcl/io/pcd_io.h>
 #include <pcl/filters/voxel_grid.h>
-#include <pcl/registration/ndt.h>
+#include <pclomp/ndt_omp.h>
 #include <pcl_conversions/pcl_conversions.h>
 
 #include <small_gicp/points/point_cloud.hpp>
 #include <small_gicp/ann/kdtree_omp.hpp>
 #include <small_gicp/registration/registration_helper.hpp>
 #include <small_gicp/ann/gaussian_voxelmap.hpp>
+#include <small_gicp/util/downsampling_omp.hpp>
+#include <small_gicp/util/normal_estimation_omp.hpp>
+
+#include "class_weighted_gicp.hpp"
+#ifdef USE_NDT_CUDA
+#include "ndt_cuda_matcher.hpp"
+#endif
+#include "pose.hpp"
 
 #include <tf2_ros/transform_broadcaster.h>
 #include <geometry_msgs/TransformStamped.h>
@@ -56,6 +67,7 @@
 
 #include <Eigen/Geometry>
 
+#include <algorithm>
 #include <cerrno>
 #include <cstring>
 #include <deque>
@@ -271,6 +283,21 @@ private:
         pnh_.param<std::string>("matcher_type", matcher_type_, "ndt");
         pnh_.param<std::string>("source_mode", source_mode_, "features");
 
+        // map_pcd_path가 비어 있으면 source_mode에 맞는 맵을 고른다.
+        //   accumulated        -> raw_map_pcd_path(2)
+        //   static / features  -> feature_map_pcd_path(2)
+        // map_pcd_path를 직접 준 경우(launch arg, 다른 yaml)는 그 값이 우선한다.
+        if (map_pcd_path_.empty())
+        {
+            const std::string prefix =
+                (source_mode_ == "accumulated") ? "raw_map_pcd_path" : "feature_map_pcd_path";
+            pnh_.param<std::string>(prefix, map_pcd_path_, "");
+            pnh_.param<std::string>(prefix + "2", map_pcd_path2_, "");
+        }
+        ROS_INFO_STREAM("[map_localizer] source_mode=" << source_mode_
+                        << " map=" << map_pcd_path_
+                        << (map_pcd_path2_.empty() ? "" : " + " + map_pcd_path2_));
+
         pnh_.param<std::string>("plane_feature_topic", plane_topic_,
                                 "/online_static_feature/scan_plane_features");
         pnh_.param<std::string>("corner_feature_topic", corner_topic_,
@@ -290,12 +317,41 @@ private:
         pnh_.param("max_path_poses", max_path_poses_, 0);  // 0 = 무제한
 
         // Initial T_map_lidar (LSMCL initialize를 대신하는 수동 초기값)
-        pnh_.param("init_x", init_x_, 0.0);
-        pnh_.param("init_y", init_y_, 0.0);
-        pnh_.param("init_z", init_z_, 0.0);
-        pnh_.param("init_roll", init_roll_, 0.0);
-        pnh_.param("init_pitch", init_pitch_, 0.0);
-        pnh_.param("init_yaw", init_yaw_, 0.0);
+        // 1) bag_name이 있으면 yaml의 init_poses/<bag_name>/{x,y,z,roll,pitch,yaw}에서 읽는다.
+        // 2) init_x.. 를 직접 준 경우(launch arg, 다른 yaml)는 그 성분만 덮어쓴다.
+        pnh_.param<std::string>("bag_name", bag_name_, "");
+        if (!bag_name_.empty())
+        {
+            const std::string ns = "init_poses/" + bag_name_;
+            bool found = false;
+            try { found = pnh_.hasParam(ns); }
+            catch (const std::exception &) { found = false; } // 숫자로 시작하는 등 잘못된 이름
+            if (found)
+            {
+                pnh_.param(ns + "/x", init_x_, 0.0);
+                pnh_.param(ns + "/y", init_y_, 0.0);
+                pnh_.param(ns + "/z", init_z_, 0.0);
+                pnh_.param(ns + "/roll", init_roll_, 0.0);
+                pnh_.param(ns + "/pitch", init_pitch_, 0.0);
+                pnh_.param(ns + "/yaw", init_yaw_, 0.0);
+            }
+            else if (pnh_.hasParam("init_x"))   // LAS/Isaac yaml처럼 표 없이 init_x.. 를 쓰는 설정
+                ROS_WARN("[map_localizer] bag '%s' not in init_poses; using init_x.. params",
+                         bag_name_.c_str());
+            else
+                throw std::runtime_error("[map_localizer] no initial pose for bag '" + bag_name_ +
+                                         "': add map_localizer/init_poses/" + bag_name_ +
+                                         " to the yaml (keys must start with a letter)");
+        }
+        pnh_.param("init_x", init_x_, init_x_);
+        pnh_.param("init_y", init_y_, init_y_);
+        pnh_.param("init_z", init_z_, init_z_);
+        pnh_.param("init_roll", init_roll_, init_roll_);
+        pnh_.param("init_pitch", init_pitch_, init_pitch_);
+        pnh_.param("init_yaw", init_yaw_, init_yaw_);
+        ROS_INFO("[map_localizer] bag=%s init x=%.3f y=%.3f z=%.3f roll=%.4f pitch=%.4f yaw=%.4f [rad]",
+                 bag_name_.empty() ? "(none)" : bag_name_.c_str(),
+                 init_x_, init_y_, init_z_, init_roll_, init_pitch_, init_yaw_);
 
         pnh_.param("map_voxel_leaf", map_voxel_leaf_, 0.4);
         // RViz 표시용 map_cloud 토픽 전용 축약. 정합에는 쓰이지 않는다.
@@ -308,7 +364,8 @@ private:
         pnh_.param("ndt_resolution", ndt_resolution_, 1.0);
         pnh_.param("ndt_step_size", ndt_step_size_, 0.1);
         pnh_.param("ndt_trans_eps", ndt_trans_eps_, 0.01);
-        pnh_.param("ndt_max_iterations", ndt_max_iterations_, 50);
+        pnh_.param("ndt_max_iterations", ndt_max_iterations_, 35);
+        pnh_.param("ndt_num_threads", ndt_num_threads_, 4);
 
         // small_gicp
         // small_gicp repo 기본값 그대로 (RegistrationSetting 참조)
@@ -330,6 +387,22 @@ private:
         // true 면 small_gicp 가 수렴 판정을 못 준 프레임도 버린다(예전 동작).
         // false = small_gicp 원본에 가까운 동작.
         pnh_.param("reject_on_not_converged", reject_on_not_converged_, false);
+
+        // [저널 2번] 수직/수평 역비율 정합 가중치
+        pnh_.param("use_class_weight", use_class_weight_, false);
+        pnh_.param("class_weight_max_ratio", class_weight_max_ratio_, 3.0);
+        // NDT는 source_voxel_leaf로, small_gicp는 sg_downsample_resolution으로 라벨별로 나눠 축약한다.
+        const bool weight_ndt = matcher_type_ == "ndt";
+        const bool weight_sg = (matcher_type_ == "vgicp" || matcher_type_ == "gicp") &&
+                               source_voxel_leaf_ <= 0.0;
+        if (use_class_weight_ && (source_mode_ != "static" || !(weight_ndt || weight_sg)))
+        {
+            ROS_WARN("[map_localizer] use_class_weight needs source_mode=static and matcher "
+                     "ndt, or vgicp|gicp with source_voxel_leaf=0 -> disabled");
+            use_class_weight_ = false;
+        }
+        ROS_INFO("[map_localizer] class weight: %s (max ratio %.1f)",
+                 use_class_weight_ ? "on" : "off", class_weight_max_ratio_);
 
         // cloud와 odom pose의 stamp 허용 차이. 둘 다 같은 입력 스캔의 stamp를 그대로 쓰므로
         // 원래 0이어야 하고, 0.02 s는 여유값이다. (odom_stamp_tolerance는 더 이상 쓰지 않는다)
@@ -450,8 +523,36 @@ private:
             ndt_.setStepSize(ndt_step_size_);
             ndt_.setTransformationEpsilon(ndt_trans_eps_);
             ndt_.setMaximumIterations(ndt_max_iterations_);
+            ndt_.setNumThreads(ndt_num_threads_);
+            ndt_.setNeighborhoodSearchMethod(pclomp::DIRECT7); // HDL-Loc과 같음
             ndt_.setInputTarget(map_cloud_);
+            // PCL은 지도 KD-tree를 첫 align에서 만든다(0.1 m raw 맵에서 약 9 s).
+            // 여기서 미리 만들어 두지 않으면 첫 프레임이 밀려 스캔이 빠진다.
+            CloudXYZ::Ptr warmup(new CloudXYZ());
+            for (size_t i = 0; i < 100; ++i)
+                warmup->push_back((*map_cloud_)[i * map_cloud_->size() / 100]);
+            CloudXYZ unused;
+            ndt_.setInputSource(warmup);
+            ndt_.align(unused);
             return;
+        }
+
+        if (matcher_type_ == "ndt_cuda_d2d" || matcher_type_ == "ndt_cuda_p2d")
+        {
+#ifdef USE_NDT_CUDA
+            ndt_cuda_ = std::make_unique<online_static_feature::NdtCudaMatcher>(
+                matcher_type_ == "ndt_cuda_d2d", ndt_resolution_, ndt_trans_eps_,
+                ndt_max_iterations_);
+            ndt_cuda_->setTarget(map_cloud_->points.front().data, map_cloud_->size(), 4);
+            // 첫 GPU 호출은 준비 시간이 붙으므로 여기서 한 번 돌려 둔다.
+            const Eigen::Matrix4d identity = Eigen::Matrix4d::Identity();
+            ndt_cuda_->align(map_cloud_->points.front().data,
+                             std::min<size_t>(map_cloud_->size(), 20000), 4, identity.data());
+            return;
+#else
+            throw std::runtime_error("[map_localizer] matcher_type=" + matcher_type_ + " needs a build "
+                                     "with CUDA (-DBUILD_NDT_CUDA=ON).");
+#endif
         }
 
         // small_gicp 세팅: 맵은 한 번만 전처리해서 캐시
@@ -636,7 +737,9 @@ private:
              // 보정량을 센서 위치에서 표현한 값: (C_prev O_t)^-1 (C_new O_t) = O_t^-1 delta O_t.
              // corr_dx/dy 는 odom 원점 기준이라 원점에서 멀어질수록 회전 보정이 지렛대로
              // 섞여 들어간다. 프레임간 jitter 지표는 이 열을 쓸 것.
-             << "corr_lidar_dx,corr_lidar_dy,corr_lidar_dz,corr_lidar_dyaw\n";
+             << "corr_lidar_dx,corr_lidar_dy,corr_lidar_dz,corr_lidar_dyaw,"
+             // [저널 2번] 축약 이후 클래스별 점 수와 적용한 가중치 (끄면 0,0,1,1)
+             << "n_vertical,n_horizontal,w_vertical,w_horizontal\n";
         ROS_INFO_STREAM("[map_localizer] log: " << log_csv_path_);
     }
 
@@ -664,7 +767,32 @@ private:
                            const geometry_msgs::PoseStamped::ConstPtr &odom_msg)
     {
         CloudXYZ::Ptr source(new CloudXYZ());
-        pcl::fromROSMsg(*msg, *source);
+        source_labels_.clear();
+        if (use_class_weight_)
+        {
+            const bool has_label = std::any_of(
+                msg->fields.begin(), msg->fields.end(),
+                [](const sensor_msgs::PointField &f) { return f.name == "intensity"; });
+            if (has_label)
+            {
+                pcl::PointCloud<pcl::PointXYZI> labeled;
+                pcl::fromROSMsg(*msg, labeled);
+                source->reserve(labeled.size());
+                source_labels_.reserve(labeled.size());
+                for (const auto &p : labeled.points)
+                {
+                    source->push_back(pcl::PointXYZ(p.x, p.y, p.z));
+                    source_labels_.push_back(static_cast<int>(p.intensity));
+                }
+            }
+            else
+            {
+                ROS_WARN_THROTTLE(5.0, "[map_localizer] use_class_weight is on but the "
+                                       "cloud has no label -> unweighted");
+            }
+        }
+        if (source_labels_.empty())
+            pcl::fromROSMsg(*msg, *source);
         process(source, msg->header.stamp, poseMsgToIsometry(odom_msg->pose));
     }
 
@@ -683,14 +811,17 @@ private:
         }
 
         // Source 다운샘플링
-        if (source_voxel_leaf_ > 0.0)
+        n_vertical_ = n_horizontal_ = 0;
+        class_weights_ = online_static_feature::ClassWeights();
+        point_weights_.clear();
+        if (matcher_type_ == "ndt" && use_class_weight_ && source_labels_.size() == source->size())
         {
-            pcl::VoxelGrid<pcl::PointXYZ> vg;
-            vg.setLeafSize(source_voxel_leaf_, source_voxel_leaf_, source_voxel_leaf_);
-            vg.setInputCloud(source);
-            CloudXYZ::Ptr filtered(new CloudXYZ());
-            vg.filter(*filtered);
-            source = filtered;
+            source = downsampleByClass(*source, source_voxel_leaf_);
+        }
+        else if (source_voxel_leaf_ > 0.0)
+        {
+            // PCL VoxelGrid는 먼 점이 있으면 복셀 번호가 int32를 넘어 축약을 건너뛴다 → 직접 구현한 것을 쓴다.
+            source = downsample(source, source_voxel_leaf_);
         }
 
         // 최초 T_map_odom 초기화: 사용자가 지정한 초기 map pose를 만듦 
@@ -705,13 +836,13 @@ private:
                  Eigen::AngleAxisd(init_pitch_, Eigen::Vector3d::UnitY()) *
                  Eigen::AngleAxisd(init_roll_, Eigen::Vector3d::UnitX()))
                     .toRotationMatrix();
-            T_map_odom_ = T_map_lidar_init * T_odom_lidar.inverse();
+            T_map_odom_ = online_static_feature::Pose(T_map_lidar_init * T_odom_lidar.inverse());
             initialized_ = true;
         }
 
         // Initial guess 설정
         // 매 프레임 직전에 성공했던 T_map_odom을 다음 map matching의 초기값으로 사용
-        const Eigen::Isometry3d prediction = T_map_odom_;
+        const Eigen::Isometry3d prediction = T_map_odom_.isometry();
 
         double fitness = -1.0;
         bool converged = false;
@@ -728,6 +859,10 @@ private:
         // Map matching 실행
         if (matcher_type_ == "ndt")
             converged = alignNdt(source, prediction, T_map_odom_new, fitness);
+#ifdef USE_NDT_CUDA
+        else if (ndt_cuda_)
+            converged = alignNdtCuda(source, prediction, T_odom_lidar, T_map_odom_new, fitness);
+#endif
         else
             converged = alignSmallGicp(source, prediction, T_map_odom_new, fitness,
                                        preprocess_ms, src_points_used);
@@ -753,7 +888,7 @@ private:
                               corr_trans > max_correction_trans_ ||
                               corr_rot_deg > max_correction_rot_deg_;
         if (!rejected)
-            T_map_odom_ = T_map_odom_new;
+            T_map_odom_ = online_static_feature::Pose(T_map_odom_new);
         else
             ROS_WARN_THROTTLE(2.0,
                 "[map_localizer] correction rejected (conv=%d, dt=%.2fm, dr=%.1fdeg)",
@@ -770,11 +905,112 @@ private:
                   Eigen::Isometry3d &result, double &fitness)
     {
         ndt_.setInputSource(source);
+        ndt_.setPointWeights(point_weights_); // 비어 있으면 가중치 없음
         CloudXYZ aligned;
         ndt_.align(aligned, guess.matrix().cast<float>());
         result.matrix() = ndt_.getFinalTransformation().cast<double>();
         fitness = ndt_.getFitnessScore();
         return ndt_.hasConverged();
+    }
+
+#ifdef USE_NDT_CUDA
+    // GPU NDT일때 map matching 함수
+    // GPU는 float32라서 odom 원점(수백 m 밖) 대신 LiDAR 좌표의 점으로 정합하고, 결과를 되돌린다.
+    bool alignNdtCuda(const CloudXYZ::Ptr &source,
+                      const Eigen::Isometry3d &guess, const Eigen::Isometry3d &T_odom_lidar,
+                      Eigen::Isometry3d &result, double &fitness)
+    {
+        const Eigen::Isometry3d T_lidar_odom = T_odom_lidar.inverse();
+        CloudXYZ local;
+        local.reserve(source->size());
+        for (const auto &p : source->points)
+        {
+            const Eigen::Vector3f q =
+                (T_lidar_odom * p.getVector3fMap().cast<double>()).cast<float>();
+            local.push_back(pcl::PointXYZ(q.x(), q.y(), q.z()));
+        }
+
+        const Eigen::Isometry3d T_guess = guess * T_odom_lidar; // T_map_lidar
+        try
+        {
+            const auto res = ndt_cuda_->align(local.points.front().data, local.size(), 4,
+                                              T_guess.matrix().data());
+            Eigen::Isometry3d T_map_lidar;
+            T_map_lidar.matrix() = Eigen::Map<const Eigen::Matrix4d>(res.T);
+            result = T_map_lidar * T_lidar_odom;
+            fitness = res.cost;
+            return res.converged;
+        }
+        catch (const std::exception &e)
+        {
+            ROS_ERROR_THROTTLE(1.0, "[map_localizer] GPU NDT failed: %s", e.what());
+            result = guess;
+            return false;
+        }
+    }
+#endif
+
+    // [저널 2번] 축약 이후 점 수로 가중치를 정한다. 점은 수직, 수평 순서로 합쳐져 있어야 한다.
+    void setClassWeights(size_t n_vertical, size_t n_horizontal)
+    {
+        n_vertical_ = n_vertical;
+        n_horizontal_ = n_horizontal;
+        class_weights_ = online_static_feature::inverseRatioWeights(
+            n_vertical, n_horizontal, class_weight_max_ratio_);
+        point_weights_.assign(n_vertical, class_weights_.vertical);
+        point_weights_.insert(point_weights_.end(), n_horizontal, class_weights_.horizontal);
+    }
+
+    // NDT용: 라벨별로 축약한 뒤 수직, 수평 순서로 합친다. leaf <= 0 이면 축약하지 않는다.
+    CloudXYZ::Ptr downsampleByClass(const CloudXYZ &source, double leaf)
+    {
+        CloudXYZ::Ptr vertical(new CloudXYZ()), horizontal(new CloudXYZ());
+        for (size_t i = 0; i < source.size(); ++i)
+            (source_labels_[i] == online_static_feature::kClassHorizontal ? horizontal : vertical)
+                ->push_back(source[i]);
+        if (leaf > 0.0)
+        {
+            vertical = downsample(vertical, leaf);
+            horizontal = downsample(horizontal, leaf);
+        }
+        setClassWeights(vertical->size(), horizontal->size());
+        CloudXYZ::Ptr merged(new CloudXYZ(*vertical));
+        *merged += *horizontal;
+        return merged;
+    }
+
+    // small_gicp용: 클래스별로 축약한 뒤 합치고, 축약 이후 점 수로 가중치를 정한다.
+    // 공분산은 가중치를 끈 경로와 같이 합친 클라우드의 이웃으로 추정한다.
+    small_gicp::PointCloud::Ptr preprocessByClass(const CloudXYZ &source)
+    {
+        std::vector<Eigen::Vector4f> vertical, horizontal;
+        for (size_t i = 0; i < source.size(); ++i)
+        {
+            const auto &p = source[i];
+            if (!pcl::isFinite(p))
+                continue;
+            auto &dst = (source_labels_[i] == online_static_feature::kClassHorizontal)
+                            ? horizontal : vertical;
+            dst.emplace_back(p.x, p.y, p.z, 1.0f);
+        }
+        auto ds = [&](const std::vector<Eigen::Vector4f> &pts) {
+            return small_gicp::voxelgrid_sampling_omp(
+                small_gicp::PointCloud(pts), sg_downsample_resolution_, sg_num_threads_);
+        };
+        const auto v = ds(vertical);
+        const auto h = ds(horizontal);
+        setClassWeights(v->size(), h->size());
+
+        auto merged = std::make_shared<small_gicp::PointCloud>();
+        merged->resize(n_vertical_ + n_horizontal_);
+        for (size_t i = 0; i < n_vertical_; ++i)
+            merged->point(i) = v->point(i);
+        for (size_t i = 0; i < n_horizontal_; ++i)
+            merged->point(n_vertical_ + i) = h->point(i);
+        small_gicp::KdTree<small_gicp::PointCloud> tree(merged);
+        small_gicp::estimate_normals_covariances_omp(*merged, tree, sg_num_neighbors_,
+                                                     sg_num_threads_);
+        return merged;
     }
 
     // Small-GICP일때 map matching 함수
@@ -784,18 +1020,29 @@ private:
                         double &preprocess_ms, size_t &src_points_used)
     {
         const auto t_pre = SteadyClock::now();
-        const auto source_vec = cloudToVec4f(*source);
-        auto [sg_source, sg_source_tree] =
-            small_gicp::preprocess_points(source_vec, sg_downsample_resolution_,
-                                          sg_num_neighbors_, sg_num_threads_);
+        const bool weighted = use_class_weight_ && source_labels_.size() == source->size();
+        small_gicp::PointCloud::Ptr sg_source;
+        if (weighted)
+            sg_source = preprocessByClass(*source);
+        else
+            sg_source = small_gicp::preprocess_points(
+                cloudToVec4f(*source), sg_downsample_resolution_,
+                sg_num_neighbors_, sg_num_threads_).first;
         preprocess_ms = elapsedMs(t_pre, SteadyClock::now());
         src_points_used = sg_source->size();
-        (void)sg_source_tree;
         // VGICP는 GaussianVoxelMap 전용 오버로드를, 나머지(GICP/ICP/PLANE_ICP)는
         // target KD-tree 오버로드를 호출해야 한다. tree 오버로드에 VGICP를 넘기면
         // small_gicp가 identity를 반환하므로 반드시 분기한다.
         small_gicp::RegistrationResult res;
-        if (sg_setting_.type == small_gicp::RegistrationSetting::VGICP)
+        if (weighted && sg_setting_.type == small_gicp::RegistrationSetting::VGICP)
+            res = online_static_feature::alignClassWeighted(
+                *sg_target_voxelmap_, *sg_source, *sg_target_voxelmap_,
+                point_weights_, guess, sg_setting_, -1.0);
+        else if (weighted)
+            res = online_static_feature::alignClassWeighted(
+                *sg_target_, *sg_source, *sg_target_tree_, point_weights_, guess,
+                sg_setting_, sg_max_corr_dist_ * sg_max_corr_dist_);
+        else if (sg_setting_.type == small_gicp::RegistrationSetting::VGICP)
             res = small_gicp::align(*sg_target_voxelmap_, *sg_source,
                                     guess, sg_setting_);
         else
@@ -803,6 +1050,7 @@ private:
                                     guess, sg_setting_);
         result = res.T_target_source;
         // small_gicp fitness 대용: 평균 residual error
+        // 가중치를 켜면 가중 잔차의 평균이라, 끈 실행의 fitness와 직접 비교하지 말 것.
         fitness = (res.num_inliers > 0)
                       ? res.error / static_cast<double>(res.num_inliers)
                       : std::numeric_limits<double>::max();
@@ -819,7 +1067,8 @@ private:
     {
         frame_count_++;
         // 스캔 매칭으로 구한 오도메트리 pose에 맵 매칭으로 구한 최종 변환을 곱해서 map pose를 구함
-        const Eigen::Isometry3d T_map_lidar = T_map_odom_ * T_odom_lidar;
+        const Eigen::Isometry3d T_map_odom = T_map_odom_.isometry();
+        const Eigen::Isometry3d T_map_lidar = T_map_odom * T_odom_lidar;
 
         // 궤적 누적: intensity에 frame index를 담아 시간 순서를 남긴다.
         if (!traj_pcd_path_.empty())
@@ -833,7 +1082,7 @@ private:
         }
 
         map_pose_pub_.publish(isometryToPoseMsg(T_map_lidar, stamp, map_frame_id_));
-        map_odom_pub_.publish(isometryToPoseMsg(T_map_odom_, stamp, map_frame_id_));
+        map_odom_pub_.publish(isometryToPoseMsg(T_map_odom, stamp, map_frame_id_));
 
         // 오도메트리 좌표계의 accumulator / feature cloud를 Rviz의 맵 프레임에서 볼 수 있음
         if (publish_tf_) // map -> odom TF 발행
@@ -842,11 +1091,10 @@ private:
             tf_msg.header.stamp = stamp;
             tf_msg.header.frame_id = map_frame_id_;
             tf_msg.child_frame_id = odom_frame_id_;
-            tf_msg.transform.translation.x = T_map_odom_.translation().x();
-            tf_msg.transform.translation.y = T_map_odom_.translation().y();
-            tf_msg.transform.translation.z = T_map_odom_.translation().z();
-            Eigen::Quaterniond q(T_map_odom_.linear());
-            q.normalize();
+            tf_msg.transform.translation.x = T_map_odom_.t.x();
+            tf_msg.transform.translation.y = T_map_odom_.t.y();
+            tf_msg.transform.translation.z = T_map_odom_.t.z();
+            const Eigen::Quaterniond &q = T_map_odom_.q;
             tf_msg.transform.rotation.w = q.w();
             tf_msg.transform.rotation.x = q.x();
             tf_msg.transform.rotation.y = q.y();
@@ -866,7 +1114,7 @@ private:
         {
             CloudXYZ aligned;
             pcl::transformPointCloud(*source, aligned,
-                                     T_map_odom_.matrix().cast<float>());
+                                     T_map_odom_.matrix4f());
             sensor_msgs::PointCloud2 msg;
             pcl::toROSMsg(aligned, msg);
             msg.header.stamp = stamp;
@@ -878,11 +1126,11 @@ private:
             return;
         double roll, pitch, yaw;
         rpyFromIsometry(T_map_lidar, roll, pitch, yaw);
-        const Eigen::Isometry3d delta = prediction.inverse() * T_map_odom_;
+        const Eigen::Isometry3d delta = prediction.inverse() * T_map_odom;
         double droll, dpitch, dyaw;
         rpyFromIsometry(delta, droll, dpitch, dyaw);
         double mo_roll, mo_pitch, mo_yaw;
-        rpyFromIsometry(T_map_odom_, mo_roll, mo_pitch, mo_yaw);
+        rpyFromIsometry(T_map_odom, mo_roll, mo_pitch, mo_yaw);
         const Eigen::Isometry3d delta_lidar = T_odom_lidar.inverse() * delta * T_odom_lidar;
         double dl_roll, dl_pitch, dl_yaw;
         rpyFromIsometry(delta_lidar, dl_roll, dl_pitch, dl_yaw);
@@ -907,7 +1155,9 @@ private:
              << delta_lidar.translation().x() << ','
              << delta_lidar.translation().y() << ','
              << delta_lidar.translation().z() << ','
-             << dl_yaw << '\n';
+             << dl_yaw << ','
+             << n_vertical_ << ',' << n_horizontal_ << ','
+             << class_weights_.vertical << ',' << class_weights_.horizontal << '\n';
         log_.flush();
     }
 
@@ -957,6 +1207,7 @@ private:
 
     // 화살표 마커를 진행 방향으로 그리기 위한 상태 (시각화 전용)
 
+    std::string bag_name_;
     double init_x_ = 0, init_y_ = 0, init_z_ = 0;
     double init_roll_ = 0, init_pitch_ = 0, init_yaw_ = 0;
 
@@ -964,25 +1215,38 @@ private:
     double viz_voxel_leaf_ = 0.0;
     double source_voxel_leaf_ = 0.0;
     double ndt_resolution_ = 1.0, ndt_step_size_ = 0.1, ndt_trans_eps_ = 0.01;
-    int ndt_max_iterations_ = 50;
+    int ndt_max_iterations_ = 35;   // ndt_omp 기본값(HDL-Loc과 같음)
+    int ndt_num_threads_ = 4;
     double sg_downsample_resolution_ = 0.25, sg_max_corr_dist_ = 1.0;
     int sg_num_threads_ = 4, sg_max_iterations_ = 20;
     int sg_num_neighbors_ = 10;
     double sg_voxel_resolution_ = 1.0;
     double max_correction_trans_ = 2.0, max_correction_rot_deg_ = 10.0;
     bool reject_on_not_converged_ = false;
+
+    // [저널 2번] 수직/수평 역비율 정합 가중치
+    bool use_class_weight_ = false;
+    double class_weight_max_ratio_ = 3.0;  // 두 라벨 가중치 비의 상한. 0 이하 = 제한 없음
+    std::vector<int> source_labels_;       // source 점별 라벨 (켰을 때만)
+    std::vector<double> point_weights_;    // 축약 이후 점별 가중치
+    size_t n_vertical_ = 0, n_horizontal_ = 0;
+    online_static_feature::ClassWeights class_weights_;
+
     int min_source_points_ = 50;
     double odom_sync_slop_sec_ = 0.02;
     int sync_queue_size_ = 20;
 
     CloudXYZ::Ptr map_cloud_;
-    pcl::NormalDistributionsTransform<pcl::PointXYZ, pcl::PointXYZ> ndt_;
+    pclomp::NormalDistributionsTransform<pcl::PointXYZ, pcl::PointXYZ> ndt_;
+#ifdef USE_NDT_CUDA
+    std::unique_ptr<online_static_feature::NdtCudaMatcher> ndt_cuda_;
+#endif
     small_gicp::RegistrationSetting sg_setting_;
     small_gicp::PointCloud::Ptr sg_target_;
     std::shared_ptr<small_gicp::KdTree<small_gicp::PointCloud>> sg_target_tree_;
     small_gicp::GaussianVoxelMap::Ptr sg_target_voxelmap_;  // VGICP 전용 캐시
 
-    Eigen::Isometry3d T_map_odom_ = Eigen::Isometry3d::Identity();
+    online_static_feature::Pose T_map_odom_;  // 저장은 단위 쿼터니언(double)
     bool initialized_ = false;
 
     std::ofstream log_;
@@ -1005,6 +1269,9 @@ int main(int argc, char **argv)
     }
     catch (const std::exception &e)
     {
+        // 생성자에서 실패하면 NodeHandle 소멸과 함께 roscpp가 내려가 ROS_FATAL이
+        // 출력되지 않는 경우가 있어 stderr에도 직접 쓴다.
+        std::cerr << "[map_localizer] FATAL: " << e.what() << std::endl;
         ROS_FATAL_STREAM(e.what());
         return 1;
     }
