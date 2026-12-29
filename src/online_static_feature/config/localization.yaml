@@ -220,9 +220,11 @@ map_localizer:
   #   수직 = 끝까지 통과한 pillar(그 안의 지면 복셀은 수평).
   #   source_mode=static 에서 ndt(CPU), 또는 vgicp|gicp + source_voxel_leaf=0 일 때 동작한다. 이 스위치 하나로 feature 노드의
   #   수직/수평 라벨 발행까지 같이 켜진다(corner/planar 분류가 아니며, use_feature_classification=0 이어야 한다). 켜면 vgicp|gicp 의 fitness 는 끈 실행과 직접 비교하지 말 것.
-  #   주의: 수직 점이 아주 적은 스캔에서는 소수의 점에 가중치가 몰린다. 0813 16라인 CPU NDT 앞 719 s에서
-  #   0.3 m 이상 이동이 8번 -> 309번으로 늘었다(수직 점 중앙값 26개).
+  #   주의: 수직 점이 아주 적은 스캔에서는 소수의 점에 가중치가 몰리므로 상한(class_weight_max_ratio)을 둔다.
+  #   0813 16라인 CPU NDT 앞 737 s의 0.3 m 이상 이동: 끔 9번, 상한 없음 313번, 상한 3 13번.
   use_class_weight: false
+  # 두 라벨 가중치 비의 상한. 3 = 한쪽 점을 다른 쪽의 3배까지만 반영(0.75 : 0.25). 0 = 제한 없음.
+  class_weight_max_ratio: 3.0
 
   # small_gicp 의 converged 는 정합 품질이 아니라 "마지막 갱신량이 eps 아래였나"다.
   # 원저자 KITTI 벤치마크도 검사하지 않는다. false = 원본에 가까운 동작.

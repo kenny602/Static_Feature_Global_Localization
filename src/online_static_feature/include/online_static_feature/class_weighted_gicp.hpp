@@ -3,6 +3,7 @@
 // small_gicp GICPFactor를 감싸 점별 가중치를 H, b, e에 똑같이 곱한다.
 // third_party/small_gicp는 수정하지 않는다.
 
+#include <algorithm>
 #include <vector>
 
 #include <small_gicp/factors/gicp_factor.hpp>
@@ -28,15 +29,26 @@ struct ClassWeights
 //   합이 1로 정규화: w_v = r_v / (r_v + r_h),  w_h = r_h / (r_v + r_h)
 // N_v, N_h는 축약한 뒤 정합에 실제로 들어가는 수직/수평 점 수다.
 // 라벨별 가중치 총합이 같아진다: N_v w_v = N_h w_h.
+// max_ratio: 두 가중치의 비(r_v / r_h)를 1/max_ratio ~ max_ratio 로 제한한다. 한 라벨의 점이 몇 개뿐일 때
+// 그 점들에 정합이 끌려가는 것을 막는다. 제한에 걸리면 총합은 같지 않다. 0 이하 = 제한 없음.
 // 한 라벨의 점이 없으면 균형을 잡을 대상이 없으므로 둘 다 1.
-inline ClassWeights inverseRatioWeights(size_t n_vertical, size_t n_horizontal)
+inline ClassWeights inverseRatioWeights(size_t n_vertical, size_t n_horizontal,
+                                        double max_ratio)
 {
     ClassWeights w;
     if (n_vertical == 0 || n_horizontal == 0)
         return w;
     const double n_total = static_cast<double>(n_vertical + n_horizontal);
-    const double inv_ratio_vertical = n_total / static_cast<double>(n_vertical);
-    const double inv_ratio_horizontal = n_total / static_cast<double>(n_horizontal);
+    double inv_ratio_vertical = n_total / static_cast<double>(n_vertical);
+    double inv_ratio_horizontal = n_total / static_cast<double>(n_horizontal);
+    if (max_ratio > 0.0)
+    {
+        // 큰 쪽을 작은 쪽의 max_ratio 배까지만 허용
+        const double limit = std::max(max_ratio, 1.0) *
+                             std::min(inv_ratio_vertical, inv_ratio_horizontal);
+        inv_ratio_vertical = std::min(inv_ratio_vertical, limit);
+        inv_ratio_horizontal = std::min(inv_ratio_horizontal, limit);
+    }
     const double sum = inv_ratio_vertical + inv_ratio_horizontal;
     w.vertical = inv_ratio_vertical / sum;
     w.horizontal = inv_ratio_horizontal / sum;

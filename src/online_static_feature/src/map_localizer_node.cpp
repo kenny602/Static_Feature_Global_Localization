@@ -346,6 +346,7 @@ private:
 
         // [저널 2번] 수직/수평 역비율 정합 가중치
         pnh_.param("use_class_weight", use_class_weight_, false);
+        pnh_.param("class_weight_max_ratio", class_weight_max_ratio_, 3.0);
         // NDT는 source_voxel_leaf로, small_gicp는 sg_downsample_resolution으로 라벨별로 나눠 축약한다.
         const bool weight_ndt = matcher_type_ == "ndt";
         const bool weight_sg = (matcher_type_ == "vgicp" || matcher_type_ == "gicp") &&
@@ -356,7 +357,8 @@ private:
                      "ndt, or vgicp|gicp with source_voxel_leaf=0 -> disabled");
             use_class_weight_ = false;
         }
-        ROS_INFO("[map_localizer] class weight: %s", use_class_weight_ ? "on" : "off");
+        ROS_INFO("[map_localizer] class weight: %s (max ratio %.1f)",
+                 use_class_weight_ ? "on" : "off", class_weight_max_ratio_);
 
         // cloud와 odom pose의 stamp 허용 차이. 둘 다 같은 입력 스캔의 stamp를 그대로 쓰므로
         // 원래 0이어야 하고, 0.02 s는 여유값이다. (odom_stamp_tolerance는 더 이상 쓰지 않는다)
@@ -909,7 +911,8 @@ private:
     {
         n_vertical_ = n_vertical;
         n_horizontal_ = n_horizontal;
-        class_weights_ = online_static_feature::inverseRatioWeights(n_vertical, n_horizontal);
+        class_weights_ = online_static_feature::inverseRatioWeights(
+            n_vertical, n_horizontal, class_weight_max_ratio_);
         point_weights_.assign(n_vertical, class_weights_.vertical);
         point_weights_.insert(point_weights_.end(), n_horizontal, class_weights_.horizontal);
     }
@@ -1178,6 +1181,7 @@ private:
 
     // [저널 2번] 수직/수평 역비율 정합 가중치
     bool use_class_weight_ = false;
+    double class_weight_max_ratio_ = 3.0;  // 두 라벨 가중치 비의 상한. 0 이하 = 제한 없음
     std::vector<int> source_labels_;       // source 점별 라벨 (켰을 때만)
     std::vector<double> point_weights_;    // 축약 이후 점별 가중치
     size_t n_vertical_ = 0, n_horizontal_ = 0;

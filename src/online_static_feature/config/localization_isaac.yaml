@@ -165,6 +165,8 @@ map_localizer:
   #   식과 동작 조건은 localization.yaml 의 같은 항목 설명을 볼 것.
   #   ndt(CPU) 또는 vgicp|gicp + source_voxel_leaf=0 에서, 방법 적용(source_mode=static)일 때만 쓰인다.
   use_class_weight: false
+  # 두 라벨 가중치 비의 상한. 3 = 한쪽 점을 다른 쪽의 3배까지만 반영(0.75 : 0.25). 0 = 제한 없음.
+  class_weight_max_ratio: 3.0
 
   # small_gicp 의 converged 는 정합 품질이 아니라 "마지막 갱신량이 eps 아래였나"다.
   # 원저자 KITTI 벤치마크도 검사하지 않는다. false = 원본에 가까운 동작.
