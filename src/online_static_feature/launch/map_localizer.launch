@@ -42,7 +42,7 @@
   <arg name="deskew_ref" default="" />
 
   <arg name="source_mode"  default="static" />  <!-- features | static | accumulated -->
-  <arg name="matcher_type" default="vgicp" />        <!-- ndt | gicp | vgicp | icp | plane_icp -->
+  <arg name="matcher_type" default="ndt" />          <!-- ndt | ndt_cuda_d2d | ndt_cuda_p2d (GPU) | gicp | vgicp | icp | plane_icp -->
   <!-- <arg name="output_dir"
        default="/home/rain/MAV_journal_ws/output/map_localizer/ETRI_LAS_EVAL/static_point/small_gicp/TRACK024/3frame/chunk08_50cm" /> -->
   <arg name="output_dir"

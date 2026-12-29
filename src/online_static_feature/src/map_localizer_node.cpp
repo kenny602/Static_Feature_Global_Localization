@@ -12,7 +12,9 @@
 //     offline map with initial guess = previous T_map_odom.
 //
 // Matcher backends (param `matcher_type`):
-//   "ndt"                       -> pcl::NormalDistributionsTransform
+//   "ndt"                       -> pclomp::NormalDistributionsTransform (ndt_omp, 멀티스레드)
+//   "ndt_cuda_d2d" |
+//   "ndt_cuda_p2d"              -> GPU NDT (fast_gicp, BUILD_NDT_CUDA=ON 필요)
 //   "gicp" | "plane_icp" |
 //   "icp"  | "vgicp"            -> small_gicp (map preprocessed once)
 //
@@ -29,6 +31,7 @@
 //   ~aligned_source  sensor_msgs/PointCloud2    (debug, map frame)
 //   CSV log per frame for the precision-evaluation harness.
 
+#include <iostream>
 #include <ros/ros.h>
 #include <sensor_msgs/PointCloud2.h>
 #include <geometry_msgs/PoseStamped.h>
@@ -41,7 +44,7 @@
 #include <pcl/point_types.h>
 #include <pcl/io/pcd_io.h>
 #include <pcl/filters/voxel_grid.h>
-#include <pcl/registration/ndt.h>
+#include <pclomp/ndt_omp.h>
 #include <pcl_conversions/pcl_conversions.h>
 
 #include <small_gicp/points/point_cloud.hpp>
@@ -52,6 +55,9 @@
 #include <small_gicp/util/normal_estimation_omp.hpp>
 
 #include "class_weighted_gicp.hpp"
+#ifdef USE_NDT_CUDA
+#include "ndt_cuda_matcher.hpp"
+#endif
 #include "pose.hpp"
 
 #include <tf2_ros/transform_broadcaster.h>
@@ -314,7 +320,8 @@ private:
         pnh_.param("ndt_resolution", ndt_resolution_, 1.0);
         pnh_.param("ndt_step_size", ndt_step_size_, 0.1);
         pnh_.param("ndt_trans_eps", ndt_trans_eps_, 0.01);
-        pnh_.param("ndt_max_iterations", ndt_max_iterations_, 50);
+        pnh_.param("ndt_max_iterations", ndt_max_iterations_, 35);
+        pnh_.param("ndt_num_threads", ndt_num_threads_, 4);
 
         // small_gicp
         // small_gicp repo 기본값 그대로 (RegistrationSetting 참조)
@@ -468,8 +475,36 @@ private:
             ndt_.setStepSize(ndt_step_size_);
             ndt_.setTransformationEpsilon(ndt_trans_eps_);
             ndt_.setMaximumIterations(ndt_max_iterations_);
+            ndt_.setNumThreads(ndt_num_threads_);
+            ndt_.setNeighborhoodSearchMethod(pclomp::DIRECT7); // HDL-Loc과 같음
             ndt_.setInputTarget(map_cloud_);
+            // PCL은 지도 KD-tree를 첫 align에서 만든다(0.1 m raw 맵에서 약 9 s).
+            // 여기서 미리 만들어 두지 않으면 첫 프레임이 밀려 스캔이 빠진다.
+            CloudXYZ::Ptr warmup(new CloudXYZ());
+            for (size_t i = 0; i < 100; ++i)
+                warmup->push_back((*map_cloud_)[i * map_cloud_->size() / 100]);
+            CloudXYZ unused;
+            ndt_.setInputSource(warmup);
+            ndt_.align(unused);
             return;
+        }
+
+        if (matcher_type_ == "ndt_cuda_d2d" || matcher_type_ == "ndt_cuda_p2d")
+        {
+#ifdef USE_NDT_CUDA
+            ndt_cuda_ = std::make_unique<online_static_feature::NdtCudaMatcher>(
+                matcher_type_ == "ndt_cuda_d2d", ndt_resolution_, ndt_trans_eps_,
+                ndt_max_iterations_);
+            ndt_cuda_->setTarget(map_cloud_->points.front().data, map_cloud_->size(), 4);
+            // 첫 GPU 호출은 준비 시간이 붙으므로 여기서 한 번 돌려 둔다.
+            const Eigen::Matrix4d identity = Eigen::Matrix4d::Identity();
+            ndt_cuda_->align(map_cloud_->points.front().data,
+                             std::min<size_t>(map_cloud_->size(), 20000), 4, identity.data());
+            return;
+#else
+            throw std::runtime_error("[map_localizer] matcher_type=" + matcher_type_ + " needs a build "
+                                     "with CUDA (-DBUILD_NDT_CUDA=ON).");
+#endif
         }
 
         // small_gicp 세팅: 맵은 한 번만 전처리해서 캐시
@@ -730,12 +765,8 @@ private:
         // Source 다운샘플링
         if (source_voxel_leaf_ > 0.0)
         {
-            pcl::VoxelGrid<pcl::PointXYZ> vg;
-            vg.setLeafSize(source_voxel_leaf_, source_voxel_leaf_, source_voxel_leaf_);
-            vg.setInputCloud(source);
-            CloudXYZ::Ptr filtered(new CloudXYZ());
-            vg.filter(*filtered);
-            source = filtered;
+            // PCL VoxelGrid는 먼 점이 있으면 복셀 번호가 int32를 넘어 축약을 건너뛴다 → 직접 구현한 것을 쓴다.
+            source = downsample(source, source_voxel_leaf_);
         }
 
         // 최초 T_map_odom 초기화: 사용자가 지정한 초기 map pose를 만듦 
@@ -773,6 +804,10 @@ private:
         // Map matching 실행
         if (matcher_type_ == "ndt")
             converged = alignNdt(source, prediction, T_map_odom_new, fitness);
+#ifdef USE_NDT_CUDA
+        else if (ndt_cuda_)
+            converged = alignNdtCuda(source, prediction, T_odom_lidar, T_map_odom_new, fitness);
+#endif
         else
             converged = alignSmallGicp(source, prediction, T_map_odom_new, fitness,
                                        preprocess_ms, src_points_used);
@@ -821,6 +856,43 @@ private:
         fitness = ndt_.getFitnessScore();
         return ndt_.hasConverged();
     }
+
+#ifdef USE_NDT_CUDA
+    // GPU NDT일때 map matching 함수
+    // GPU는 float32라서 odom 원점(수백 m 밖) 대신 LiDAR 좌표의 점으로 정합하고, 결과를 되돌린다.
+    bool alignNdtCuda(const CloudXYZ::Ptr &source,
+                      const Eigen::Isometry3d &guess, const Eigen::Isometry3d &T_odom_lidar,
+                      Eigen::Isometry3d &result, double &fitness)
+    {
+        const Eigen::Isometry3d T_lidar_odom = T_odom_lidar.inverse();
+        CloudXYZ local;
+        local.reserve(source->size());
+        for (const auto &p : source->points)
+        {
+            const Eigen::Vector3f q =
+                (T_lidar_odom * p.getVector3fMap().cast<double>()).cast<float>();
+            local.push_back(pcl::PointXYZ(q.x(), q.y(), q.z()));
+        }
+
+        const Eigen::Isometry3d T_guess = guess * T_odom_lidar; // T_map_lidar
+        try
+        {
+            const auto res = ndt_cuda_->align(local.points.front().data, local.size(), 4,
+                                              T_guess.matrix().data());
+            Eigen::Isometry3d T_map_lidar;
+            T_map_lidar.matrix() = Eigen::Map<const Eigen::Matrix4d>(res.T);
+            result = T_map_lidar * T_lidar_odom;
+            fitness = res.cost;
+            return res.converged;
+        }
+        catch (const std::exception &e)
+        {
+            ROS_ERROR_THROTTLE(1.0, "[map_localizer] GPU NDT failed: %s", e.what());
+            result = guess;
+            return false;
+        }
+    }
+#endif
 
     // [저널 2번] 클래스별로 축약한 뒤 합치고, 축약 이후 점 수로 가중치를 정한다.
     // 공분산은 가중치를 끈 경로와 같이 합친 클라우드의 이웃으로 추정한다.
@@ -1069,7 +1141,8 @@ private:
     double viz_voxel_leaf_ = 0.0;
     double source_voxel_leaf_ = 0.0;
     double ndt_resolution_ = 1.0, ndt_step_size_ = 0.1, ndt_trans_eps_ = 0.01;
-    int ndt_max_iterations_ = 50;
+    int ndt_max_iterations_ = 35;   // ndt_omp 기본값(HDL-Loc과 같음)
+    int ndt_num_threads_ = 4;
     double sg_downsample_resolution_ = 0.25, sg_max_corr_dist_ = 1.0;
     int sg_num_threads_ = 4, sg_max_iterations_ = 20;
     int sg_num_neighbors_ = 10;
@@ -1089,7 +1162,10 @@ private:
     int sync_queue_size_ = 20;
 
     CloudXYZ::Ptr map_cloud_;
-    pcl::NormalDistributionsTransform<pcl::PointXYZ, pcl::PointXYZ> ndt_;
+    pclomp::NormalDistributionsTransform<pcl::PointXYZ, pcl::PointXYZ> ndt_;
+#ifdef USE_NDT_CUDA
+    std::unique_ptr<online_static_feature::NdtCudaMatcher> ndt_cuda_;
+#endif
     small_gicp::RegistrationSetting sg_setting_;
     small_gicp::PointCloud::Ptr sg_target_;
     std::shared_ptr<small_gicp::KdTree<small_gicp::PointCloud>> sg_target_tree_;
@@ -1118,6 +1194,9 @@ int main(int argc, char **argv)
     }
     catch (const std::exception &e)
     {
+        // 생성자에서 실패하면 NodeHandle 소멸과 함께 roscpp가 내려가 ROS_FATAL이
+        // 출력되지 않는 경우가 있어 stderr에도 직접 쓴다.
+        std::cerr << "[map_localizer] FATAL: " << e.what() << std::endl;
         ROS_FATAL_STREAM(e.what());
         return 1;
     }
