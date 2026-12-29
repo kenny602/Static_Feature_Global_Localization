@@ -283,6 +283,21 @@ private:
         pnh_.param<std::string>("matcher_type", matcher_type_, "ndt");
         pnh_.param<std::string>("source_mode", source_mode_, "features");
 
+        // map_pcd_path가 비어 있으면 source_mode에 맞는 맵을 고른다.
+        //   accumulated        -> raw_map_pcd_path(2)
+        //   static / features  -> feature_map_pcd_path(2)
+        // map_pcd_path를 직접 준 경우(launch arg, 다른 yaml)는 그 값이 우선한다.
+        if (map_pcd_path_.empty())
+        {
+            const std::string prefix =
+                (source_mode_ == "accumulated") ? "raw_map_pcd_path" : "feature_map_pcd_path";
+            pnh_.param<std::string>(prefix, map_pcd_path_, "");
+            pnh_.param<std::string>(prefix + "2", map_pcd_path2_, "");
+        }
+        ROS_INFO_STREAM("[map_localizer] source_mode=" << source_mode_
+                        << " map=" << map_pcd_path_
+                        << (map_pcd_path2_.empty() ? "" : " + " + map_pcd_path2_));
+
         pnh_.param<std::string>("plane_feature_topic", plane_topic_,
                                 "/online_static_feature/scan_plane_features");
         pnh_.param<std::string>("corner_feature_topic", corner_topic_,
@@ -302,12 +317,41 @@ private:
         pnh_.param("max_path_poses", max_path_poses_, 0);  // 0 = 무제한
 
         // Initial T_map_lidar (LSMCL initialize를 대신하는 수동 초기값)
-        pnh_.param("init_x", init_x_, 0.0);
-        pnh_.param("init_y", init_y_, 0.0);
-        pnh_.param("init_z", init_z_, 0.0);
-        pnh_.param("init_roll", init_roll_, 0.0);
-        pnh_.param("init_pitch", init_pitch_, 0.0);
-        pnh_.param("init_yaw", init_yaw_, 0.0);
+        // 1) bag_name이 있으면 yaml의 init_poses/<bag_name>/{x,y,z,roll,pitch,yaw}에서 읽는다.
+        // 2) init_x.. 를 직접 준 경우(launch arg, 다른 yaml)는 그 성분만 덮어쓴다.
+        pnh_.param<std::string>("bag_name", bag_name_, "");
+        if (!bag_name_.empty())
+        {
+            const std::string ns = "init_poses/" + bag_name_;
+            bool found = false;
+            try { found = pnh_.hasParam(ns); }
+            catch (const std::exception &) { found = false; } // 숫자로 시작하는 등 잘못된 이름
+            if (found)
+            {
+                pnh_.param(ns + "/x", init_x_, 0.0);
+                pnh_.param(ns + "/y", init_y_, 0.0);
+                pnh_.param(ns + "/z", init_z_, 0.0);
+                pnh_.param(ns + "/roll", init_roll_, 0.0);
+                pnh_.param(ns + "/pitch", init_pitch_, 0.0);
+                pnh_.param(ns + "/yaw", init_yaw_, 0.0);
+            }
+            else if (pnh_.hasParam("init_x"))   // LAS/Isaac yaml처럼 표 없이 init_x.. 를 쓰는 설정
+                ROS_WARN("[map_localizer] bag '%s' not in init_poses; using init_x.. params",
+                         bag_name_.c_str());
+            else
+                throw std::runtime_error("[map_localizer] no initial pose for bag '" + bag_name_ +
+                                         "': add map_localizer/init_poses/" + bag_name_ +
+                                         " to the yaml (keys must start with a letter)");
+        }
+        pnh_.param("init_x", init_x_, init_x_);
+        pnh_.param("init_y", init_y_, init_y_);
+        pnh_.param("init_z", init_z_, init_z_);
+        pnh_.param("init_roll", init_roll_, init_roll_);
+        pnh_.param("init_pitch", init_pitch_, init_pitch_);
+        pnh_.param("init_yaw", init_yaw_, init_yaw_);
+        ROS_INFO("[map_localizer] bag=%s init x=%.3f y=%.3f z=%.3f roll=%.4f pitch=%.4f yaw=%.4f [rad]",
+                 bag_name_.empty() ? "(none)" : bag_name_.c_str(),
+                 init_x_, init_y_, init_z_, init_roll_, init_pitch_, init_yaw_);
 
         pnh_.param("map_voxel_leaf", map_voxel_leaf_, 0.4);
         // RViz 표시용 map_cloud 토픽 전용 축약. 정합에는 쓰이지 않는다.
@@ -1163,6 +1207,7 @@ private:
 
     // 화살표 마커를 진행 방향으로 그리기 위한 상태 (시각화 전용)
 
+    std::string bag_name_;
     double init_x_ = 0, init_y_ = 0, init_z_ = 0;
     double init_roll_ = 0, init_pitch_ = 0, init_yaw_ = 0;
 

@@ -480,7 +480,7 @@ pcl::PointCloud<pcl::PointXYZRGB>::Ptr classifyAllPillars(
             addEmittedPoint(key, vox->k_index, pt, 255, 255, 255,
                             EmitKind::PLANAR, 0, label_horizontal);
     };
- 
+
     // ── 공통 헬퍼: voxel normal과 z축 내적 (α) ──────────────────────────────
     const Eigen::Vector3d z_axis(0.0, 0.0, 1.0);
     auto alphaOfVoxel = [&z_axis](const VoxelPoints *vox) -> double {
@@ -489,7 +489,7 @@ pcl::PointCloud<pcl::PointXYZRGB>::Ptr classifyAllPillars(
             return 0.0;
         return std::fabs(vox->normal.dot(z_axis));
     };
-
+ 
     auto kMinOfPillar = [](const PillarData &pillar) -> int64_t {
         int64_t k_min = std::numeric_limits<int64_t>::max();
         for (const auto *vox : pillar.voxels)
@@ -736,20 +736,13 @@ pcl::PointCloud<pcl::PointXYZRGB>::Ptr classifyAllPillars(
         if (!params.use_feature_classification)
         {
             const auto t_emit0 = ProfClock::now();
-            // 끝까지 통과한 pillar = 수직. 단 지면 복셀(k_min)까지 통째로 보존되므로
-            // k_min 만 α 를 확인해 수평이면 수평으로 둔다.
-            const int64_t k_bottom =
-                params.label_voxel_class ? kMinOfPillar(*ptr) : 0;
+            // 끝까지 통과한 pillar = 모두 수직 (맨 아래 바닥 복셀 포함).
             for (const auto *vox : ptr->voxels)
             {
                 if (!vox) continue;
-                const bool is_ground =
-                    params.label_voxel_class && vox->k_index == k_bottom &&
-                    alphaOfVoxel(vox) >= params.horiz_normal_thresh;
-                const uint8_t label = is_ground ? label_horizontal : label_vertical;
                 for (const auto &pt : vox->points)
                     addEmittedPoint(kv.first, vox->k_index, pt, 255, 255, 255,
-                                    EmitKind::PLANAR, 0, label);
+                                    EmitKind::PLANAR, 0, label_vertical);
             }
             prof_emit_ms += ProfMs(ProfClock::now() - t_emit0).count();
             continue;

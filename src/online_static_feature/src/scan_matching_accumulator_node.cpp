@@ -97,7 +97,7 @@ public:
         loadParams();
         initLatencyLog();
 
-        cloud_sub_ = nh_.subscribe(input_topic_, 2,
+        cloud_sub_ = nh_.subscribe(input_topic_, 20,
                                    &ScanMatchingAccumulatorNode::cloudCallback,
                                    this);
         dense_pub_ = pnh_.advertise<sensor_msgs::PointCloud2>(

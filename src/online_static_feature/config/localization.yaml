@@ -21,7 +21,7 @@ scan_matching_accumulator_node:
 
   # raw 1프레임을 odom frame으로 발행. accumulated 조건의 소스가 바로 이것.
   window_frames: 1
-  submap_frames: 1          # scan-to-scan (target = 직전 1프레임)
+  submap_frames: 3          # scan-to-scan (target = 직전 1프레임)
   publish_every_n_frames: 1
   publish_only_full_window: true
   publish_submap: false
@@ -31,7 +31,7 @@ scan_matching_accumulator_node:
   dense_leaf_size: 0.0          # 0 = 발행 클라우드에 복셀 축약 없음
   max_correspondence_distance: 2.0
   voxel_resolution: 1.0
-  num_threads: 4
+  num_threads: 8
 
   # 입력 crop. 여기서만 점이 실제로 버려진다.
   min_range: 1.0
@@ -68,7 +68,9 @@ online_static_feature_node:
 
   # pillar 통계(n_voxel_min, n_ref, span filter)가 점 밀도를 가정하므로
   # feature 조건에는 누적이 필요하다. raw 조건에는 해당 없음.
-  window_frames: 3
+  # source_mode=accumulated면 이 노드가 기동하지 않으므로 이 값은 static일 때만 쓰인다.
+  # → 모드를 바꿀 때 고칠 필요 없다.
+  window_frames: 4
   publish_every_n_frames: 1
 
   # dense_window_cloud가 이미 odom frame이라 추가 변환 불필요
@@ -81,7 +83,7 @@ online_static_feature_node:
   # classifyAllPillars의 pillar 루프 OpenMP 스레드 수. 1이면 직렬.
   # 12코어인데 accumulator(num_threads=6)와 map_localizer(sg_num_threads=6)가
   # 동시에 돌므로 다 쓰면 경합한다.
-  classify_num_threads: 4
+  classify_num_threads: 8
 
   # buildVoxelAndPillarMap Step1(포인트→voxel 해시 삽입) 스레드 수.
   # 1 = 기존 단일 map 직렬 경로 (발산 시 여기로 즉시 복귀).
@@ -100,10 +102,15 @@ map_localizer:
   # map_pcd_path:  /home/rain/offline_static_feature_ws/src/output_corner_define_pcd/ETRI_노은역/LAS_data/ETRI_xyzi_surface.pcd
   # map_pcd_path2: /home/rain/offline_static_feature_ws/src/output_corner_define_pcd/ETRI_노은역/LAS_data/ETRI_xyzi_corner.pcd
   # LAS - prior map / ETRI bag 파일 - online 스캔
-  # map_pcd_path: /home/rain/data/ETRI_노은역/new_data/pcd_result/LAS_ICRA_map.pcd
-  # map_pcd_path2: ""
-  map_pcd_path:  /home/rain/offline_static_feature_ws/src/output_ETRI_Noeun_ICRA/LAS_data//ETRI_xyzi_ICRA_surface.pcd
-  map_pcd_path2: /home/rain/offline_static_feature_ws/src/output_ETRI_Noeun_ICRA/LAS_data//ETRI_xyzi_ICRA_corner.pcd
+  #
+  # 맵은 launch의 source_mode 하나로 자동 선택된다. 여기서 주석을 바꿀 필요 없음.
+  #   accumulated       -> raw_map_pcd_path (+ raw_map_pcd_path2)
+  #   static / features -> feature_map_pcd_path + feature_map_pcd_path2
+  # map_pcd_path / map_pcd_path2 를 쓰면(여기든 launch arg든) 모드와 무관하게 그 맵이 우선한다.
+  raw_map_pcd_path:      /home/rain/data/ETRI_노은역/new_data/pcd_result/LAS_ICRA_map.pcd
+  raw_map_pcd_path2:     ""
+  feature_map_pcd_path:  /home/rain/offline_static_feature_ws/src/output_ETRI_Noeun_ICRA/LAS_data//ETRI_xyzi_ICRA_surface.pcd
+  feature_map_pcd_path2: /home/rain/offline_static_feature_ws/src/output_ETRI_Noeun_ICRA/LAS_data//ETRI_xyzi_ICRA_corner.pcd
 
   # source_mode별 입력 토픽
   plane_feature_topic:  /online_static_feature_node/scan_plane_features
@@ -122,7 +129,7 @@ map_localizer:
   # LAS 맵은 UTM52N(EPSG:32652)에서 offset(348800, 4026400, 70)만 뺀 좌표계라
   # 0이면 맵 밖 250 m+ 지점에서 시작한다.
   #
-  # 산출 근거 (bag: ~/data/ETRI_노은역/bag/test1_ros1_standard.bag)
+  # 산출 근거 (bag: ~/data/ETRI_노은역/bag/noeun_20250813_ros1.bag, 예전 이름 test1_ros1_standard.bag)
   #  x,y : /ublox_gps_node/fix 첫 fix를 UTM52N 변환 -> (396.92, 205.21).
   #        첫 스캔을 맵에 대고 ±25 m 2D 전역탐색한 최적점이 여기서 1.4 m 거리라
   #        GPS가 맞는 것으로 확인(수동 CloudCompare 픽은 15 m 틀렸었다).
@@ -138,37 +145,49 @@ map_localizer:
   #        yaw 오차 2°면 50 m 점이 1.7 m 밀린다. sg_max_corr_dist=2.0 이므로
   #        ±2° 안이어야 하는데 충분히 들어온다.)
 
-  # LAS map 말고 교수님이 주신 지도에서 250813 백파일
-  # init_x: 0.0
-  # init_y: 0.0
-  # init_z: 0.0
-  # init_yaw: 0.0
+  # bag 별 초기 pose. launch 의 bag 인자(파일 이름 또는 경로)에서 .bag 을 뗀 이름으로 고른다.
+  #   roslaunch ... bag:=noeun_20250813_ros1.bag
+  # 새 bag 을 쓰려면 여기에 항목을 추가한다. 키는 영문자로 시작해야 한다(ROS 파라미터 이름 규칙).
+  # launch 에 init_x:= 등을 직접 주면 그 성분은 이 표보다 우선한다(perturbation 실험용).
+  # 각도는 rad. 빠진 성분은 0.
+  #
+  # (참고) LAS map 말고 교수님이 주신 지도에서 250813 백파일: 전부 0
+  init_poses:
+    # 250813 (예전 이름 test1_ros1_standard.bag). 산출 근거는 위 주석.
+    noeun_20250813_ros1:
+      x: 396.38
+      y: 206.76
+      z: 17.78
+      yaw: -0.1108          # [rad] = -6.35°. 이전 값 -6.35는 rad로 읽혀 -3.83°로 들어갔다
 
-  # 250813 백파일
-  # init_x: 396.38
-  # init_y: 206.76
-  # init_z: 17.78
-  # init_yaw: -0.1108          # [rad] = -6.35°. 이전 값 -6.35는 rad로 읽혀 -3.83°로 들어갔다
+    # 250919: 처음 120 s 스캔 누적 서브맵을 지도에 6DoF ICP (최근접 중앙값 0.16 m, 4DoF 2위 후보와 inlier 0.70 vs 0.39)
+    # LAS_ICRA_map 기준 첫 스캔 라이다 자세. yaw 3.31°, roll 2.16°, pitch -0.82°
+    my_camera_bag_20250919_ros1:
+      x: 398.93
+      y: 206.60
+      z: 17.72
+      roll: 0.0377
+      pitch: -0.0144
+      yaw: 0.0578
 
-  # 250919 백파일
-  # 처음 120 s 스캔 누적 서브맵을 지도에 6DoF ICP (최근접 중앙값 0.16 m, 4DoF 2위 후보와 inlier 0.70 vs 0.39)
-  # LAS_ICRA_map 기준 첫 스캔 라이다 자세. yaw 3.31°, roll 2.16°, pitch -0.82° (각도 파라미터는 rad)
-  init_x: 398.93
-  init_y: 206.60
-  init_z: 17.72
-  init_roll: 0.0377
-  init_pitch: -0.0144
-  init_yaw: 0.0578
+    # 260821: 처음 85 s(지상 직진 구간) 스캔 누적 서브맵을 지도에 6DoF ICP (최근접 중앙값 0.18 m, 4DoF 2위 후보와 inlier 0.66 vs 0.38)
+    # LAS_ICRA_map 기준 첫 스캔 라이다 자세. yaw 95.26°, roll -0.03°, pitch -0.73°
+    demo26_noeun_20260821_ros1:
+      x: 287.12
+      y: 278.80
+      z: 20.09
+      roll: -0.0005
+      pitch: -0.0127
+      yaw: 1.6627
 
-  # 260821 백파일
-  # 처음 85 s(지상 직진 구간) 스캔 누적 서브맵을 지도에 6DoF ICP (최근접 중앙값 0.18 m, 4DoF 2위 후보와 inlier 0.66 vs 0.38)
-  # LAS_ICRA_map 기준 첫 스캔 라이다 자세. yaw 95.26°, roll -0.03°, pitch -0.73° (각도 파라미터는 rad)
-  # init_x: 287.12
-  # init_y: 278.80
-  # init_z: 20.09
-  # init_roll: -0.0005
-  # init_pitch: -0.0127
-  # init_yaw: 1.6627
+    # 260821 앞 82 s만 자른 bag(지상 구간, 시작 시각이 원본과 같음) → 원본과 같은 초기 자세
+    demo26_noeun_20260821_ros1_82s:
+      x: 287.12
+      y: 278.80
+      z: 20.09
+      roll: -0.0005
+      pitch: -0.0127
+      yaw: 1.6627
 
   # ── 지도 정합 옵션 ─────────────────────────────────────────────────────────
   # 정합 방식은 launch의 matcher_type으로 고른다.
@@ -183,12 +202,14 @@ map_localizer:
   # [공통]
   # 지도 간격 [m]. 맵 로드 직후 1회. NDT는 이 간격의 점으로 1 m 칸 분포를 만든다(HDL-Loc과 같은 0.1).
   # NDT에서 0.5로 두면 칸당 점이 부족해 static 맵에서 경로를 잃었다(0919 16라인).
-  map_voxel_leaf: 0.1
+  map_voxel_leaf: 0.25
+  # map_voxel_leaf: 0.25 # small gicp 세팅
   # 스캔 간격 [m]. 0 = 끄기. NDT는 0.5(라인 축소 실험, HDL-Loc과 같음).
   # 0.25는 0813 128라인 MAV에서 평균 62 ms, 스캔의 14%가 100 ms를 넘어 99개가 빠졌고 경로는 0.5와 거의 같았다.
   # CPU NDT에서 0.1은 0813 128라인에서 스캔당 약 0.3 s라 실시간이 안 된다.
   # small_gicp로 돌릴 때는 0으로 둔다(아래 sg_downsample_resolution이 대신 줄인다).
-  source_voxel_leaf: 0.5
+  # source_voxel_leaf: 0.5
+  source_voxel_leaf: 0
   # RViz 표시용 map_cloud 토픽 전용 간격 [m]. 정합에는 영향 없음. 0 = 끄기(정합 target을 그대로 발행).
   # raw 맵은 0.25로 축약해도 수천만 점이라 RViz가 못 띄운다.
   viz_voxel_leaf: 0.5
@@ -199,9 +220,9 @@ map_localizer:
   ndt_num_threads: 8            # CPU NDT(ndt)만
 
   # [small_gicp] matcher_type = vgicp | gicp | plane_icp | icp
-  sg_downsample_resolution: 0.5 # 지도와 스캔을 이 간격으로 줄인다 [m] (preprocess_points: 축약+KD-tree+공분산)
+  sg_downsample_resolution: 0.25 # 지도와 스캔을 이 간격으로 줄인다 [m] (preprocess_points: 축약+KD-tree+공분산)
   sg_voxel_resolution: 1.0      # vgicp만: GaussianVoxelMap 복셀 크기 [m]
-  sg_num_threads: 4
+  sg_num_threads: 8
   # 공분산 추정용 kNN 개수. 고윳값은 (1e-3,1,1)로 정규화되어 버려지므로
   # 이 값은 지역 평면 '법선 방향'의 평균 범위를 정한다.
   # 10 = small_gicp preprocess_points 기본값
@@ -217,12 +238,12 @@ map_localizer:
   #   N_v, N_h = 라벨별로 축약한 뒤 정합에 실제로 들어가는 수직/수평 점 수, N = N_v+N_h
   #   (축약 간격: ndt = source_voxel_leaf, vgicp|gicp = sg_downsample_resolution)
   #   라벨은 pillar_pca.cpp 의 분기로 정한다. 수평 = α 조건으로 살린 지면/천장 복셀,
-  #   수직 = 끝까지 통과한 pillar(그 안의 지면 복셀은 수평).
+  #   수직 = 끝까지 통과한 pillar의 모든 복셀(맨 아래 바닥 복셀 포함).
   #   source_mode=static 에서 ndt(CPU), 또는 vgicp|gicp + source_voxel_leaf=0 일 때 동작한다. 이 스위치 하나로 feature 노드의
   #   수직/수평 라벨 발행까지 같이 켜진다(corner/planar 분류가 아니며, use_feature_classification=0 이어야 한다). 켜면 vgicp|gicp 의 fitness 는 끈 실행과 직접 비교하지 말 것.
   #   주의: 수직 점이 아주 적은 스캔에서는 소수의 점에 가중치가 몰리므로 상한(class_weight_max_ratio)을 둔다.
   #   0813 16라인 CPU NDT 앞 737 s의 0.3 m 이상 이동: 끔 9번, 상한 없음 313번, 상한 3 13번.
-  use_class_weight: false
+  use_class_weight: true
   # 두 라벨 가중치 비의 상한. 3 = 한쪽 점을 다른 쪽의 3배까지만 반영(0.75 : 0.25). 0 = 제한 없음.
   class_weight_max_ratio: 3.0
 
@@ -233,8 +254,8 @@ map_localizer:
 
   # odometry 예측 대비 보정량 제한. 켜두면 정합 실패가 reject로 흡수되어
   # 궤적은 멀쩡해 보인다. 실패율을 보려면 CSV의 rejected 열을 같이 봐야 한다.
-  max_correction_trans: 5.0
-  max_correction_rot_deg: 30.0
+  max_correction_trans: 1.5
+  max_correction_rot_deg: 10.0
 
   # source cloud ↔ odom pose(T_odom_lidar) 동기화 (message_filters ApproximateTime).
   # 둘 다 같은 입력 스캔의 stamp를 쓰므로 차이는 원래 0이고 0.02 s는 여유값.

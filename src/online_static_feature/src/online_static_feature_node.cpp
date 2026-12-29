@@ -48,8 +48,8 @@ public:
         initLatencyLog();        // latency CSV chrlghk
 
         // 입력 2개(cloud / pose)의 subscriber 각각 연결
-        cloud_sub_.subscribe(nh_, cloud_topic_, 1); // cloud_topic : /scan_matching_accumulator_node/dense_window_cloud
-        pose_sub_.subscribe(nh_, pose_topic_, 10);  // pose_topic  : /scan_matching_accumulator_node/scan_matching_pose
+        cloud_sub_.subscribe(nh_, cloud_topic_, 20); // cloud_topic : /scan_matching_accumulator_node/dense_window_cloud
+        pose_sub_.subscribe(nh_, pose_topic_, 20);  // pose_topic  : /scan_matching_accumulator_node/scan_matching_pose
         
         // ApproximateTime synchronizer 설정
         sync_.setMaxIntervalDuration(ros::Duration(sync_slop_sec_));
