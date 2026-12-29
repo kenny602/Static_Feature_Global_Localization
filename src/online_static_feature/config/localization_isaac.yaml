@@ -106,7 +106,7 @@ map_localizer:
   # feature 노드를 거치지 않으므로 추출 비용이 전혀 들어가지 않는다.
   # odom frame이며 accumulator의 range/z crop만 거친 상태다
   # (dense_leaf_size=0.0이라 복셀 축약 없음). 단 정합 직전에 matcher가
-  # 다시 축약한다 - small_gicp는 sg_downsample_resolution, NDT는 축약 없음.
+  # 다시 축약한다 - small_gicp는 sg_downsample_resolution, NDT는 source_voxel_leaf.
   accumulated_topic: /scan_matching_accumulator_node/dense_window_cloud
   odom_pose_topic:   /scan_matching_accumulator_node/scan_matching_pose
 
@@ -142,8 +142,12 @@ map_localizer:
   # raw 맵은 0.25로 축약해도 수천만 점이라 RViz가 못 띄운다.
   # 0 = 끄기(정합 target을 그대로 발행).
   viz_voxel_leaf: 0.0
-  source_voxel_leaf: 0.0        # 0 = off (NDT 경로의 source 축약)
-  ndt_resolution: 1.0
+  # NDT 스캔 간격 [m]. 0 = 끄기(점을 줄이지 않아 느리다). vgicp 등 small_gicp로 돌릴 때는 0으로 둔다.
+  # MATCHER=ndt 로 돌릴 때 노은역 CPU NDT 설정은 0.5, 그때 지도(map_voxel_leaf)는 0.1 이었다.
+  source_voxel_leaf: 0.0
+  ndt_resolution: 1.0           # NDT 분포를 만드는 칸 크기 [m]
+  ndt_max_iterations: 35
+  ndt_num_threads: 4            # CPU NDT만
   sg_downsample_resolution: 0.25 # small_gicp preprocess_points (축약+KD-tree+공분산)
   sg_voxel_resolution: 1.0      # VGICP GaussianVoxelMap 복셀 크기 [m]
   sg_num_threads: 4
@@ -156,6 +160,11 @@ map_localizer:
   # (scan_matching_accumulator의 max_correspondence_distance)과 동일하게 2.0을 쓴다.
   # drift가 이 값을 넘으면 대응점을 못 찾아 회복이 불가능해진다.
   sg_max_corr_dist: 1.0
+
+  # [저널 2번] 수직/수평 역비율 정합 가중치 (작업 지시서 3-0-4). true | false
+  #   식과 동작 조건은 localization.yaml 의 같은 항목 설명을 볼 것.
+  #   ndt(CPU) 또는 vgicp|gicp + source_voxel_leaf=0 에서, 방법 적용(source_mode=static)일 때만 쓰인다.
+  use_class_weight: false
 
   # small_gicp 의 converged 는 정합 품질이 아니라 "마지막 갱신량이 eps 아래였나"다.
   # 원저자 KITTI 벤치마크도 검사하지 않는다. false = 원본에 가까운 동작.

@@ -346,12 +346,14 @@ private:
 
         // [저널 2번] 수직/수평 역비율 정합 가중치
         pnh_.param("use_class_weight", use_class_weight_, false);
-        if (use_class_weight_ &&
-            (source_mode_ != "static" || source_voxel_leaf_ > 0.0 ||
-             (matcher_type_ != "vgicp" && matcher_type_ != "gicp")))
+        // NDT는 source_voxel_leaf로, small_gicp는 sg_downsample_resolution으로 라벨별로 나눠 축약한다.
+        const bool weight_ndt = matcher_type_ == "ndt";
+        const bool weight_sg = (matcher_type_ == "vgicp" || matcher_type_ == "gicp") &&
+                               source_voxel_leaf_ <= 0.0;
+        if (use_class_weight_ && (source_mode_ != "static" || !(weight_ndt || weight_sg)))
         {
-            ROS_WARN("[map_localizer] use_class_weight needs source_mode=static, "
-                     "matcher vgicp|gicp and source_voxel_leaf=0 -> disabled");
+            ROS_WARN("[map_localizer] use_class_weight needs source_mode=static and matcher "
+                     "ndt, or vgicp|gicp with source_voxel_leaf=0 -> disabled");
             use_class_weight_ = false;
         }
         ROS_INFO("[map_localizer] class weight: %s", use_class_weight_ ? "on" : "off");
@@ -763,7 +765,14 @@ private:
         }
 
         // Source 다운샘플링
-        if (source_voxel_leaf_ > 0.0)
+        n_vertical_ = n_horizontal_ = 0;
+        class_weights_ = online_static_feature::ClassWeights();
+        point_weights_.clear();
+        if (matcher_type_ == "ndt" && use_class_weight_ && source_labels_.size() == source->size())
+        {
+            source = downsampleByClass(*source, source_voxel_leaf_);
+        }
+        else if (source_voxel_leaf_ > 0.0)
         {
             // PCL VoxelGrid는 먼 점이 있으면 복셀 번호가 int32를 넘어 축약을 건너뛴다 → 직접 구현한 것을 쓴다.
             source = downsample(source, source_voxel_leaf_);
@@ -850,6 +859,7 @@ private:
                   Eigen::Isometry3d &result, double &fitness)
     {
         ndt_.setInputSource(source);
+        ndt_.setPointWeights(point_weights_); // 비어 있으면 가중치 없음
         CloudXYZ aligned;
         ndt_.align(aligned, guess.matrix().cast<float>());
         result.matrix() = ndt_.getFinalTransformation().cast<double>();
@@ -894,7 +904,35 @@ private:
     }
 #endif
 
-    // [저널 2번] 클래스별로 축약한 뒤 합치고, 축약 이후 점 수로 가중치를 정한다.
+    // [저널 2번] 축약 이후 점 수로 가중치를 정한다. 점은 수직, 수평 순서로 합쳐져 있어야 한다.
+    void setClassWeights(size_t n_vertical, size_t n_horizontal)
+    {
+        n_vertical_ = n_vertical;
+        n_horizontal_ = n_horizontal;
+        class_weights_ = online_static_feature::inverseRatioWeights(n_vertical, n_horizontal);
+        point_weights_.assign(n_vertical, class_weights_.vertical);
+        point_weights_.insert(point_weights_.end(), n_horizontal, class_weights_.horizontal);
+    }
+
+    // NDT용: 라벨별로 축약한 뒤 수직, 수평 순서로 합친다. leaf <= 0 이면 축약하지 않는다.
+    CloudXYZ::Ptr downsampleByClass(const CloudXYZ &source, double leaf)
+    {
+        CloudXYZ::Ptr vertical(new CloudXYZ()), horizontal(new CloudXYZ());
+        for (size_t i = 0; i < source.size(); ++i)
+            (source_labels_[i] == online_static_feature::kClassHorizontal ? horizontal : vertical)
+                ->push_back(source[i]);
+        if (leaf > 0.0)
+        {
+            vertical = downsample(vertical, leaf);
+            horizontal = downsample(horizontal, leaf);
+        }
+        setClassWeights(vertical->size(), horizontal->size());
+        CloudXYZ::Ptr merged(new CloudXYZ(*vertical));
+        *merged += *horizontal;
+        return merged;
+    }
+
+    // small_gicp용: 클래스별로 축약한 뒤 합치고, 축약 이후 점 수로 가중치를 정한다.
     // 공분산은 가중치를 끈 경로와 같이 합친 클라우드의 이웃으로 추정한다.
     small_gicp::PointCloud::Ptr preprocessByClass(const CloudXYZ &source)
     {
@@ -914,24 +952,14 @@ private:
         };
         const auto v = ds(vertical);
         const auto h = ds(horizontal);
-        n_vertical_ = v->size();
-        n_horizontal_ = h->size();
-        class_weights_ = online_static_feature::inverseRatioWeights(
-            n_vertical_, n_horizontal_);
+        setClassWeights(v->size(), h->size());
 
         auto merged = std::make_shared<small_gicp::PointCloud>();
         merged->resize(n_vertical_ + n_horizontal_);
-        point_weights_.resize(merged->size());
         for (size_t i = 0; i < n_vertical_; ++i)
-        {
             merged->point(i) = v->point(i);
-            point_weights_[i] = class_weights_.vertical;
-        }
         for (size_t i = 0; i < n_horizontal_; ++i)
-        {
             merged->point(n_vertical_ + i) = h->point(i);
-            point_weights_[n_vertical_ + i] = class_weights_.horizontal;
-        }
         small_gicp::KdTree<small_gicp::PointCloud> tree(merged);
         small_gicp::estimate_normals_covariances_omp(*merged, tree, sg_num_neighbors_,
                                                      sg_num_threads_);
@@ -946,8 +974,6 @@ private:
     {
         const auto t_pre = SteadyClock::now();
         const bool weighted = use_class_weight_ && source_labels_.size() == source->size();
-        n_vertical_ = n_horizontal_ = 0;
-        class_weights_ = online_static_feature::ClassWeights();
         small_gicp::PointCloud::Ptr sg_source;
         if (weighted)
             sg_source = preprocessByClass(*source);

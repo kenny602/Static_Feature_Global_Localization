@@ -115,6 +115,10 @@ pclomp::NormalDistributionsTransform<PointSource, PointTarget>::computeTransform
   double score = 0;
   double delta_p_norm;
 
+  // [추가] 점별 가중치는 source 점 수와 같아야 한다.
+  if (!point_weights_.empty () && point_weights_.size () != input_->points.size ())
+    throw std::invalid_argument ("[ndt_omp] point weights and source points differ in size");
+
   // Calculate derivatives of initial transform vector, subsequent derivative calculations are done in the step length determination.
   score = computeDerivatives (score_gradient, hessian, output, p);
 
@@ -267,6 +271,14 @@ pclomp::NormalDistributionsTransform<PointSource, PointTarget>::computeDerivativ
 			computePointDerivatives(x, point_gradient_, point_hessian_);
 			// Update score, gradient and hessian, lines 19-21 in Algorithm 2, according to Equations 6.10, 6.12 and 6.13, respectively [Magnusson 2009]
 			score_pt += updateDerivatives(score_gradient_pt, hessian_pt, point_gradient_, point_hessian_, x_trans, c_inv, compute_hessian);
+		}
+
+		// [추가] 점별 가중치
+		if (!point_weights_.empty()) {
+			const double w = point_weights_[idx];
+			score_pt *= w;
+			score_gradient_pt *= w;
+			hessian_pt *= w;
 		}
 
 		scores[idx] = score_pt;
@@ -585,6 +597,11 @@ pclomp::NormalDistributionsTransform<PointSource, PointTarget>::computeHessian (
 			break;
 		}
 
+    // [추가] 가중치가 있으면 이 점의 몫만 따로 더한 뒤 곱한다.
+    const bool weighted = !point_weights_.empty ();
+    Eigen::Matrix<double, 6, 6> hessian_pt = Eigen::Matrix<double, 6, 6>::Zero ();
+    Eigen::Matrix<double, 6, 6> &hessian_sum = weighted ? hessian_pt : hessian;
+
     for (typename std::vector<TargetGridLeafConstPtr>::iterator neighborhood_it = neighborhood.begin (); neighborhood_it != neighborhood.end (); neighborhood_it++)
     {
       cell = *neighborhood_it;
@@ -603,9 +620,11 @@ pclomp::NormalDistributionsTransform<PointSource, PointTarget>::computeHessian (
         // Compute derivative of transform function w.r.t. transform vector, J_E and H_E in Equations 6.18 and 6.20 [Magnusson 2009]
         computePointDerivatives (x, point_gradient_, point_hessian_);
         // Update hessian, lines 21 in Algorithm 2, according to Equations 6.10, 6.12 and 6.13, respectively [Magnusson 2009]
-        updateHessian (hessian, point_gradient_, point_hessian_, x_trans, c_inv);
+        updateHessian (hessian_sum, point_gradient_, point_hessian_, x_trans, c_inv);
       }
     }
+    if (weighted)
+      hessian += point_weights_[idx] * hessian_pt;
   }
 }
 

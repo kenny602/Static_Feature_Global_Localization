@@ -41,6 +41,8 @@
 #ifndef PCL_REGISTRATION_NDT_OMP_H_
 #define PCL_REGISTRATION_NDT_OMP_H_
 
+#include <stdexcept>
+#include <vector>
 #include <pcl/registration/registration.h>
 #include <pcl/search/impl/search.hpp>
 #include "voxel_grid_covariance_omp.h"
@@ -114,6 +116,12 @@ namespace pclomp
 
     void setNumThreads(int n) {
       num_threads_ = n;
+    }
+
+    // [추가] source 점별 가중치. setInputSource에 준 점과 같은 순서다.
+    // 점마다 구한 score, gradient, hessian에 똑같이 곱한다. 비우면 원래 계산과 같다.
+    void setPointWeights(const std::vector<double>& weights) {
+      point_weights_ = weights;
     }
 
 		/** \brief Provide a pointer to the input target (e.g., the point cloud that we want to align the input source to).
@@ -494,6 +502,8 @@ namespace pclomp
   //      Eigen::Matrix<double, 18, 6> point_hessian_;
 
     int num_threads_;
+
+    std::vector<double> point_weights_; // [추가] 비어 있으면 가중치 없음
 
 	public:
 		NeighborSearchMethod search_method;

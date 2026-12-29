@@ -1,5 +1,5 @@
 #pragma once
-// [저널 2번] 수직/수평 역비율 정합 가중치 (작업 지시서 3-0-4).
+// [저널 2번] 수직/수평 역비율 정합 가중치 (작업 지시서 3-0-4). 가중치 계산은 CPU NDT도 같이 쓴다.
 // small_gicp GICPFactor를 감싸 점별 가중치를 H, b, e에 똑같이 곱한다.
 // third_party/small_gicp는 수정하지 않는다.
 
@@ -23,18 +23,23 @@ struct ClassWeights
     double horizontal = 1.0;
 };
 
-// w_v = N_h / N, w_h = N_v / N  (N = N_v + N_h, w_v + w_h = 1).
-// 점이 적은 클래스가 큰 가중치를 받고, 클래스별 총합이 같아진다: N_v w_v = N_h w_h.
-// 지시서 3-0-4의 N/(2 N_v), N/(2 N_h)와 두 가중치의 비가 같다(공통 배율만 다름).
-// 한 클래스가 비면 균형을 잡을 대상이 없으므로 둘 다 1.
+// 라벨별 점 비율의 역수를 가중치로 준다. 점이 적은 라벨일수록 오차가 정합에 크게 반영된다.
+//   비율의 역수:     r_v = N / N_v,            r_h = N / N_h      (N = N_v + N_h)
+//   합이 1로 정규화: w_v = r_v / (r_v + r_h),  w_h = r_h / (r_v + r_h)
+// N_v, N_h는 축약한 뒤 정합에 실제로 들어가는 수직/수평 점 수다.
+// 라벨별 가중치 총합이 같아진다: N_v w_v = N_h w_h.
+// 한 라벨의 점이 없으면 균형을 잡을 대상이 없으므로 둘 다 1.
 inline ClassWeights inverseRatioWeights(size_t n_vertical, size_t n_horizontal)
 {
     ClassWeights w;
     if (n_vertical == 0 || n_horizontal == 0)
         return w;
-    const double n = static_cast<double>(n_vertical + n_horizontal);
-    w.vertical = static_cast<double>(n_horizontal) / n;
-    w.horizontal = static_cast<double>(n_vertical) / n;
+    const double n_total = static_cast<double>(n_vertical + n_horizontal);
+    const double inv_ratio_vertical = n_total / static_cast<double>(n_vertical);
+    const double inv_ratio_horizontal = n_total / static_cast<double>(n_horizontal);
+    const double sum = inv_ratio_vertical + inv_ratio_horizontal;
+    w.vertical = inv_ratio_vertical / sum;
+    w.horizontal = inv_ratio_horizontal / sum;
     return w;
 }
 
